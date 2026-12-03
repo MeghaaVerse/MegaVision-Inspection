@@ -1,0 +1,417 @@
+#include "sv_template_match.h"
+
+#include "vision/FixtureBinding.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
+
+#include <map>
+#include <mutex>
+
+namespace ns_sv_template_match {
+
+string xmlSnippet;
+
+/* ================================================================== *
+ *  THE FIXTURE-CONSUMER PATTERN
+ *
+ *  This is the whole of it, and it is the same for every algorithm.
+ *  InspectionCoordinator has already run the fixture ONCE for this frame and
+ *  published the result onto this feature. A consumer only reads it:
+ *
+ *      FixtureTransform t = fixture_binding::transformOf(ftri);
+ *
+ *  t.found is true either because the fixture located the part (a real
+ *  transform) or because there is no fixture in play (identity). Either way
+ *  the algorithm does the same thing with it, which is the point: there is no
+ *  second code path to keep working.
+ *
+ *  Never call FixtureLocator here. Never search for the part. If an algorithm
+ *  does its own locating it will disagree with every other algorithm on the
+ *  same frame, and it will pay for the detection again.
+ * ================================================================== */
+
+/* ------------------------------------------------------------------ *
+ *  Learn cache -- same shape and the same reasoning as the fixture's.
+ *
+ *  Keyed on ref_img rather than the archive-array pattern the older plugins
+ *  use: those are indexed by cam_id/frame_idx, both pinned, so two features of
+ *  one type overwrite each other's learned state.
+ * ------------------------------------------------------------------ */
+
+namespace {
+
+struct CacheEntry {
+    std::shared_ptr<TemplateMatchTool> tool;
+    cv::RotatedRect roi;
+    cv::Size refSize;
+};
+
+std::mutex g_cacheMutex;
+std::map<std::string, CacheEntry> g_cache;
+
+QString absoluteRefPath(const QString& stored)
+{
+    if (stored.isEmpty()) return QString();
+    return QDir::isAbsolutePath(stored) ? stored : QDir(pwd).filePath(stored);
+}
+
+bool sameRoi(const cv::RotatedRect& a, const cv::RotatedRect& b)
+{
+    return std::abs(a.center.x - b.center.x) < 0.01f
+           && std::abs(a.center.y - b.center.y) < 0.01f
+           && std::abs(a.size.width - b.size.width) < 0.01f
+           && std::abs(a.size.height - b.size.height) < 0.01f
+           && std::abs(a.angle - b.angle) < 0.01f;
+}
+
+} // namespace
+
+static void readWidgets(features* ftri, sv_template_match_args& info)
+{
+    // Size-guarded: an XML saved before this widget existed yields a short
+    // vector, and indexing it would be undefined behaviour.
+    if (ftri->cParam.size() > 0) {
+        const int px = (int)ftri->cParam[0];
+        if (px >= 0 && px <= 256) info.searchMarginPx = px;
+    }
+}
+
+/*
+ * The template box, in base-image coordinates.
+ *
+ * Slot 0 is a rotatable rect drawn over the marking to check. Undrawn, the
+ * feature's own axis-aligned ROI stands in, so the tool is usable without
+ * touching the shape editor at all.
+ *
+ * Corner convention matches the editor's boxFromCorners() in
+ * webui/src/features/shapes/geometry.ts: centre is the mean of the corners,
+ * width |p1-p0|, height |p3-p0|, angle carried alongside. Taking the
+ * axis-aligned bounding box instead would oversize a slanted box by up to
+ * sqrt(2) and learn background with it.
+ */
+static cv::RotatedRect templateRoi(const features* ftri, const cv::Rect& rt)
+{
+    for (const featureShape& sh : ftri->shapes) {
+        if (sh.kind != SHAPE_ROTRECT || sh.slot != 0 || sh.points.size() < 4)
+            continue;
+        cv::Point2f centre(0.f, 0.f);
+        for (const cv::Point2f& pt : sh.points) centre += pt;
+        centre *= 1.0f / (float)sh.points.size();
+
+        const float w = (float)cv::norm(sh.points[1] - sh.points[0]);
+        const float h = (float)cv::norm(sh.points[3] - sh.points[0]);
+        if (w < 8.f || h < 8.f)
+            continue;
+        return cv::RotatedRect(centre, cv::Size2f(w, h), (float)sh.angle);
+    }
+    return cv::RotatedRect(cv::Point2f(rt.x + rt.width / 2.f, rt.y + rt.height / 2.f),
+                           cv::Size2f((float)rt.width, (float)rt.height), 0.f);
+}
+
+static void drawRotated(cv::Mat& overlay, const cv::RotatedRect& rr,
+                        const cv::Scalar& colour)
+{
+    if (overlay.empty()) return;
+    cv::Point2f pts[4];
+    rr.points(pts);
+    for (int i = 0; i < 4; ++i)
+        cv::line(overlay, pts[i], pts[(i + 1) % 4], colour,
+                 overlayThickness > 0 ? overlayThickness : 2);
+}
+
+/*
+ * The learned tool for this feature: from the cache, or re-learned from the
+ * stored reference -- the first frame after a restart, or the box moved.
+ * Re-learning rather than carrying serialised pixels around keeps ref_img the
+ * one source of truth. Null, with the operator-facing reason in `why`, when it
+ * cannot be had.
+ */
+static std::shared_ptr<TemplateMatchTool> toolFor(const features* ftri,
+                                                  const cv::RotatedRect& roi,
+                                                  const cv::Size& frame,
+                                                  QString& why)
+{
+    const std::string key = ftri->ref_img.toStdString();
+    {
+        std::lock_guard<std::mutex> lock(g_cacheMutex);
+        auto it = g_cache.find(key);
+        if (it != g_cache.end() && sameRoi(it->second.roi, roi)) {
+            if (it->second.refSize != frame) {
+                why = QStringLiteral("Template resolution mismatch");
+                return nullptr;
+            }
+            return it->second.tool;
+        }
+    }
+
+    cv::Mat ref = cv::imread(absoluteRefPath(ftri->ref_img).toStdString(),
+                             cv::IMREAD_GRAYSCALE);
+    if (ref.empty()) {
+        why = QStringLiteral("Template reference missing");
+        return nullptr;
+    }
+    if (ref.size() != frame) {
+        why = QStringLiteral("Template resolution mismatch");
+        return nullptr;
+    }
+    auto fresh = std::make_shared<TemplateMatchTool>();
+    fresh->setBaseROI(roi);
+    if (!fresh->learn(ref)) {
+        why = QStringLiteral("Template re-learn failed");
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_cacheMutex);
+    CacheEntry e;
+    e.tool = fresh; e.roi = roi; e.refSize = ref.size();
+    g_cache[key] = e;
+    std::cout << "[TEMPLATE] re-learned from " << key << "\n";
+    return fresh;
+}
+
+/* ------------------------------------------------------------------ *
+ *  Teach
+ * ------------------------------------------------------------------ */
+
+static double sv_template_match_calib(cv::Mat _img, cv::Rect rt,
+                                      sv_template_match_args& info,
+                                      features* ftri, cv::Mat& OverlayImage)
+{
+    if (_img.empty() || rt.width <= 0 || rt.height <= 0) {
+        ftri->result = QStringLiteral("Template teach: empty image or ROI");
+        return 0.0;
+    }
+
+    cv::Mat gray;
+    if (_img.channels() == 1) gray = _img;
+    else cv::cvtColor(_img, gray, cv::COLOR_BGR2GRAY);
+
+    const cv::RotatedRect roi = templateRoi(ftri, rt);
+    auto tool = std::make_shared<TemplateMatchTool>();
+    tool->setBaseROI(roi);
+    if (!tool->learn(gray)) {
+        ftri->result = QStringLiteral(
+            "Template teach failed: box is degenerate or off-image");
+        return 0.0;
+    }
+
+    /*
+     * Persist the full grey frame as PNG, exactly as the fixture does: learn()
+     * takes the whole image plus the ROI, so storing the frame reproduces the
+     * identical call on re-learn, and one source of truth survives a restart.
+     */
+    const QString stem = QFileInfo(xml_inuse).completeBaseName();
+    const QString name = QString("%1_%2_%3.png")
+                             .arg(stem.isEmpty() ? QString("program") : stem)
+                             .arg(ftri->name.isEmpty() ? QString("tm") : ftri->name)
+                             .arg(QDateTime::currentDateTime()
+                                      .toString("yyyyMMdd_hhmmss_zzz"));
+    const QString dir = pwd + "/TemplateMatch";
+    QDir().mkpath(dir);
+    const QString absPath = dir + "/" + name;
+    if (!cv::imwrite(absPath.toStdString(), gray)) {
+        ftri->result = QStringLiteral("Template teach: could not write reference image");
+        return 0.0;
+    }
+    ftri->ref_img = QDir(pwd).relativeFilePath(absPath);
+
+    {
+        std::lock_guard<std::mutex> lock(g_cacheMutex);
+        CacheEntry e;
+        e.tool = tool;
+        e.roi = roi;
+        e.refSize = gray.size();
+        g_cache[ftri->ref_img.toStdString()] = e;
+    }
+
+    /*
+     * Self check, same principle as the fixture's: learning only proves a
+     * patch was extracted. Score it against the very frame it came from, at
+     * identity, which must come out near 100 -- the part has not moved. That
+     * number is the realistic ceiling for this template on real frames, so the
+     * operator can set Min from it with headroom.
+     */
+    TemplateMatchTool::Params tp;
+    tp.search_margin_px = info.searchMarginPx;
+    FixtureTransform identity;
+    identity.found = true;
+    identity.matrix = (cv::Mat_<double>(2, 3) << 1, 0, 0, 0, 1, 0);
+    const TemplateMatchResult self = tool->run(gray, identity, tp);
+
+    if (!self.found) {
+        ftri->result = QStringLiteral(
+            "Template LEARNED but not re-matchable on its own teach frame - "
+            "the box may sit partly off-image");
+    } else {
+        ftri->result = QString("Template taught: %1% on its own frame "
+                               "(suggested minimum %2)")
+                           .arg(self.score, 0, 'f', 1)
+                           .arg(std::floor(self.score * 0.8));
+    }
+
+    if (!OverlayImage.empty()) {
+        drawRotated(OverlayImage, roi, cv::Scalar(0, 255, 0));
+        cv::putText(OverlayImage,
+                    cv::format("TEMPLATE TAUGHT %.1f%%", self.score),
+                    cv::Point((int)roi.boundingRect().x,
+                              std::max(20, (int)roi.boundingRect().y - 8)),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2);
+    }
+
+    std::cout << "[TEMPLATE] taught -> " << ftri->ref_img.toStdString()
+              << " roi=" << roi.size << " @" << roi.angle
+              << " selfScore=" << self.score << "\n";
+
+    info.lastScore = self.score;
+    return self.score;
+}
+
+/* ------------------------------------------------------------------ *
+ *  Run
+ * ------------------------------------------------------------------ */
+
+static double sv_template_match_infer(cv::Mat _img, cv::Rect rt,
+                                      sv_template_match_args& info,
+                                      features* ftri, cv::Mat& OverlayImage)
+{
+    if (_img.empty()) {
+        ftri->result = QStringLiteral("Template: empty frame");
+        return 0.0;
+    }
+    if (ftri->ref_img.isEmpty()) {
+        ftri->result = QStringLiteral("Template not taught");
+        return 0.0;
+    }
+
+    cv::Mat gray;
+    if (_img.channels() == 1) gray = _img;
+    else cv::cvtColor(_img, gray, cv::COLOR_BGR2GRAY);
+
+    const cv::RotatedRect roi = templateRoi(ftri, rt);
+    QString why;
+    const std::shared_ptr<TemplateMatchTool> tool = toolFor(ftri, roi, gray.size(), why);
+    if (!tool) {
+        ftri->result = why;
+        return 0.0;
+    }
+
+    // ---- the consumer pattern, in three lines --------------------------
+    const FixtureTransform t = fixture_binding::transformOf(ftri);
+    TemplateMatchTool::Params tp;
+    tp.search_margin_px = info.searchMarginPx;
+    const TemplateMatchResult r = tool->run(gray, t, tp);
+    // --------------------------------------------------------------------
+
+    const cv::RotatedRect located = FixtureLocator::transformRotatedRect(t, roi);
+    const bool usingFixture = ftri->use_fixture && ftri->fixture_found;
+
+    if (!r.found) {
+        ftri->result = usingFixture
+            ? QStringLiteral("Template not matched at the located position")
+            : QStringLiteral("Template not matched at the taught position");
+        if (!OverlayImage.empty())
+            drawRotated(OverlayImage, located, cv::Scalar(0, 0, 255));
+        info.lastScore = 0.0;
+        return 0.0;
+    }
+
+    ftri->result = QString("Template %1%%2")
+                       .arg(r.score, 0, 'f', 1)
+                       .arg(usingFixture
+                                ? QString(" (fixture %1 deg)")
+                                      .arg(ftri->fixture_angle, 0, 'f', 2)
+                                : QString(" (no fixture)"));
+
+    if (!OverlayImage.empty()) {
+        const bool ok = (r.score >= ftri->min && r.score <= ftri->max);
+        const cv::Scalar colour = ok ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255);
+        // Only where the template is NOW, as the standalone draws it. A box
+        // left at the taught position reads as a second ROI that failed to
+        // follow the part.
+        drawRotated(OverlayImage, located, colour);
+        cv::putText(OverlayImage, cv::format("TEMPLATE %.1f%%", r.score),
+                    cv::Point((int)located.boundingRect().x,
+                              std::max(20, (int)located.boundingRect().y - 8)),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.6, colour, 2);
+    }
+
+    info.lastScore = r.score;
+    return r.score;
+}
+
+/* ------------------------------------------------------------------ *
+ *  Orientation judge
+ * ------------------------------------------------------------------ */
+
+/*
+ * Score this feature's taught patch under a CANDIDATE fixture pose, leaving its
+ * result and decision alone. The fixture calls it from its own pass to settle a
+ * 180-degree ambiguity -- the standalone's resolveOrientationAmbiguity(), which
+ * judges both poses with this same tool and with Conditional Logic off, since
+ * only the raw scores are compared.
+ */
+fixture_binding::OrientationScore sv_template_match_orientation_score(
+    const cv::Mat& img, features* ftri, const FixtureTransform& t)
+{
+    fixture_binding::OrientationScore s;
+    if (img.empty() || !ftri || ftri->ref_img.isEmpty() || !t.found)
+        return s;
+
+    cv::Mat gray;
+    if (img.channels() == 1) gray = img;
+    else cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
+
+    const cv::Rect rt(ftri->x, ftri->y, ftri->width, ftri->height);
+    QString why;
+    const std::shared_ptr<TemplateMatchTool> tool =
+        toolFor(ftri, templateRoi(ftri, rt), gray.size(), why);
+    if (!tool)
+        return s;
+
+    sv_template_match_args info;
+    readWidgets(ftri, info);
+    TemplateMatchTool::Params tp;
+    tp.search_margin_px = info.searchMarginPx;
+    tp.conditional_logic_enabled = false;
+    const TemplateMatchResult r = tool->run(gray, t, tp);
+
+    s.available = true;
+    s.found = r.found;
+    s.score = r.score;
+    return s;
+}
+
+/* ------------------------------------------------------------------ *
+ *  Caller
+ * ------------------------------------------------------------------ */
+
+double sv_template_match_caller(cv::Mat _img, cv::Rect rt,
+                                common_variables1_args& camera_info1,
+                                cv::Mat& OverlayImage,
+                                features* ftri, bool& decision,
+                                bool is_calib, int frame_idx)
+{
+    (void)camera_info1;
+    (void)frame_idx;
+
+    sv_template_match_args info;
+    readWidgets(ftri, info);
+
+    const double score = is_calib
+        ? sv_template_match_calib(_img, rt, info, ftri, OverlayImage)
+        : sv_template_match_infer(_img, rt, info, ftri, OverlayImage);
+
+    ftri->mParam[0] = score;
+    ftri->mParam[1] = score;
+    if (score < ftri->min || score > ftri->max) {
+        ftri->decision = false;
+        decision = false;
+        ftri->defectCount++;
+    } else {
+        ftri->decision = true;
+    }
+    return score;
+}
+
+} // namespace ns_sv_template_match

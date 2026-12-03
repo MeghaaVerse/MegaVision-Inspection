@@ -1,0 +1,941 @@
+#include "sv_vizbot_edge_count.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <iostream>
+#include <vector>
+
+sv_vizbot_edge_count_archive_struct
+    sv_vizbot_edge_count_calib_archive_arr[NoOfCamera_for_subprogram];
+
+sv_vizbot_edge_count_archive_struct
+    sv_vizbot_edge_count_infer_archive_arr[NoOfParts_for_subprogram];
+
+namespace ns_sv_vizbot_edge_count
+{
+
+std::string xmlSnippet;
+
+enum ftri_mode
+{
+    OUTPUT_MM = 1,
+    OUTPUT_PIX = 2,
+    OUTPUT_TRUE_FALSE = 3
+};
+
+static inline int clamp_int(int value, int low, int high)
+{
+    return std::max(low, std::min(value, high));
+}
+
+static void initialise_overlay(const cv::Mat& image, cv::Mat& overlay)
+{
+    if (image.empty())
+        return;
+
+    if (overlay.empty() || overlay.size() != image.size())
+    {
+        if (image.channels() == 1)
+            cv::cvtColor(image, overlay, cv::COLOR_GRAY2BGR);
+        else if (image.channels() == 4)
+            cv::cvtColor(image, overlay, cv::COLOR_BGRA2BGR);
+        else
+            overlay = image.clone();
+
+        return;
+    }
+
+    if (overlay.channels() == 1)
+        cv::cvtColor(overlay, overlay, cv::COLOR_GRAY2BGR);
+    else if (overlay.channels() == 4)
+        cv::cvtColor(overlay, overlay, cv::COLOR_BGRA2BGR);
+}
+
+static int set_ftri_mparams_as_true_false(
+        double output_val,
+        features* ftri,
+        bool& decision,
+        bool is_calib)
+{
+    (void)is_calib;
+
+    while (ftri->mParam.size() < 2)
+        ftri->mParam.push_back(0.0);
+
+    ftri->mParam[0] = output_val;
+    ftri->mParam[1] = output_val;
+
+    if (output_val <= 0)
+    {
+        ftri->decision = false;
+        decision = false;
+        ftri->defect_count++;
+    }
+    else
+    {
+        ftri->decision = true;
+    }
+
+    return 1;
+}
+
+static int set_ftri_mparams(
+        double output_val,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int mode)
+{
+    (void)mode;
+    return set_ftri_mparams_as_true_false(
+        output_val,
+        ftri,
+        decision,
+        is_calib);
+}
+
+static void get_current_program_info(
+        sv_vizbot_edge_count_archive_struct*& info1_out,
+        features* ftri,
+        bool is_calib,
+        int frame_idx)
+{
+    if (is_calib)
+    {
+        const int idx = clamp_int(
+            ftri->cam_id - 1,
+            0,
+            NoOfCamera_for_subprogram - 1);
+
+        info1_out =
+            &sv_vizbot_edge_count_calib_archive_arr[idx];
+    }
+    else
+    {
+        const int idx = clamp_int(
+            frame_idx,
+            0,
+            NoOfParts_for_subprogram - 1);
+
+        info1_out =
+            &sv_vizbot_edge_count_infer_archive_arr[idx];
+    }
+}
+
+// ===============================================================
+// HELPER ALGORITHM FUNCTIONS
+// ===============================================================
+
+static double normAngle180(double a)
+{
+    while (a < 0.0) a += 180.0;
+    while (a >= 180.0) a -= 180.0;
+    return a;
+}
+
+static double angleDiff180(double a, double b)
+{
+    a = normAngle180(a);
+    b = normAngle180(b);
+
+    double d = std::fabs(a - b);
+
+    if (d > 90.0)
+        d = 180.0 - d;
+
+    return std::fabs(d);
+}
+
+static double lineAngleDeg(cv::Point2f p1, cv::Point2f p2)
+{
+    double a = std::atan2(p2.y - p1.y, p2.x - p1.x) * 180.0 / CV_PI;
+    return normAngle180(a);
+}
+
+static bool sortByLength(const EdgeLine& a, const EdgeLine& b)
+{
+    return a.length > b.length;
+}
+
+static cv::Mat makeGrayImage(const cv::Mat& img)
+{
+    cv::Mat gray;
+
+    if (img.channels() == 1)
+        gray = img.clone();
+    else if (img.channels() == 3)
+        cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
+    else if (img.channels() == 4)
+        cv::cvtColor(img, gray, cv::COLOR_BGRA2GRAY);
+
+    return gray;
+}
+
+static cv::Mat makeThreshold(const cv::Mat& gray,
+                             const sv_vizbot_edge_count_args& info1)
+{
+    cv::Mat bin;
+
+    int threshMin = clamp_int(info1.thresh_min, 0, 255);
+    int threshMax = clamp_int(info1.thresh_max, 0, 255);
+
+    if (threshMin > threshMax)
+        std::swap(threshMin, threshMax);
+
+    cv::inRange(gray,
+                cv::Scalar(threshMin),
+                cv::Scalar(threshMax),
+                bin);
+
+    if (info1.reverse_range)
+    {
+        cv::bitwise_not(bin, bin);
+    }
+
+    if (info1.morph_ksize > 1)
+    {
+        int k = info1.morph_ksize;
+
+        if (k % 2 == 0)
+            k++;
+
+        cv::Mat kernel = cv::getStructuringElement(
+            cv::MORPH_RECT,
+            cv::Size(k, k));
+
+        cv::morphologyEx(
+            bin,
+            bin,
+            cv::MORPH_CLOSE,
+            kernel);
+
+        cv::morphologyEx(
+            bin,
+            bin,
+            cv::MORPH_OPEN,
+            kernel);
+    }
+
+    return bin;
+}
+
+static int findLargestContour(const std::vector<std::vector<cv::Point>>& contours,
+                              double minArea)
+{
+    int bestIdx = -1;
+    double bestArea = 0.0;
+
+    for (int i = 0; i < (int)contours.size(); i++)
+    {
+        double area = cv::contourArea(contours[i]);
+
+        if (area > bestArea && area >= minArea)
+        {
+            bestArea = area;
+            bestIdx = i;
+        }
+    }
+
+    return bestIdx;
+}
+
+static double lineCenterPositionAlongNormal(const EdgeLine& l, double angleDeg)
+{
+    double theta = angleDeg * CV_PI / 180.0;
+
+    cv::Point2f d(static_cast<float>(std::cos(theta)), static_cast<float>(std::sin(theta)));
+    cv::Point2f n(-d.y, d.x);
+
+    cv::Point2f c = (l.p1 + l.p2) * 0.5f;
+
+    return c.x * n.x + c.y * n.y;
+}
+
+static double estimateDominantLineAngle(const std::vector<EdgeLine>& lines)
+{
+    if (lines.empty())
+        return 0.0;
+
+    std::vector<double> hist(180, 0.0);
+
+    for (int i = 0; i < (int)lines.size(); i++)
+    {
+        int a = cvRound(normAngle180(lines[i].angle));
+
+        if (a >= 180)
+            a = 179;
+
+        hist[a] += lines[i].length;
+    }
+
+    int best = 0;
+    double bestVal = 0.0;
+
+    for (int i = 0; i < 180; i++)
+    {
+        if (hist[i] > bestVal)
+        {
+            bestVal = hist[i];
+            best = i;
+        }
+    }
+
+    return static_cast<double>(best);
+}
+
+// ===============================================================
+// MODE 1: OUTER POLYGON EDGE
+// ===============================================================
+
+static std::vector<EdgeLine> detectOuterPolygonEdges(
+        const cv::Mat& roiGray,
+        const sv_vizbot_edge_count_args& info1,
+        cv::Mat& bin,
+        cv::Mat& largestMask,
+        cv::Mat& debugPoly)
+{
+    std::vector<EdgeLine> finalEdges;
+
+    bin = makeThreshold(roiGray, info1);
+
+    largestMask = cv::Mat::zeros(bin.size(), CV_8UC1);
+    debugPoly = cv::Mat::zeros(bin.size(), CV_8UC3);
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(bin.clone(), contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+
+    int bestIdx = findLargestContour(contours, info1.min_contour_area);
+
+    if (bestIdx < 0)
+        return finalEdges;
+
+    cv::drawContours(largestMask, contours, bestIdx, cv::Scalar(255), cv::FILLED);
+
+    std::vector<cv::Point> contourForApprox;
+
+    if (info1.use_convex_hull)
+        cv::convexHull(contours[bestIdx], contourForApprox);
+    else
+        contourForApprox = contours[bestIdx];
+
+    double peri = cv::arcLength(contourForApprox, true);
+
+    std::vector<cv::Point> approx;
+    double eps = info1.approx_epsilon_factor;
+
+    cv::approxPolyDP(contourForApprox,
+                     approx,
+                     peri * eps,
+                     true);
+
+    while (info1.quantity_max > 0 &&
+           (int)approx.size() > info1.quantity_max &&
+           eps < 0.15)
+    {
+        eps += 0.003;
+
+        cv::approxPolyDP(contourForApprox,
+                         approx,
+                         peri * eps,
+                         true);
+    }
+
+    if ((int)approx.size() < 2)
+        return finalEdges;
+
+    for (int i = 0; i < (int)approx.size(); i++)
+    {
+        cv::Point2f p1 = approx[i];
+        cv::Point2f p2 = approx[(i + 1) % approx.size()];
+
+        double len = cv::norm(p2 - p1);
+
+        if (len < info1.min_edge_length)
+            continue;
+
+        EdgeLine e;
+        e.p1 = p1;
+        e.p2 = p2;
+        e.length = len;
+        e.angle = lineAngleDeg(p1, p2);
+
+        finalEdges.push_back(e);
+    }
+
+    std::sort(finalEdges.begin(), finalEdges.end(), sortByLength);
+
+    if (info1.quantity_max > 0 && (int)finalEdges.size() > info1.quantity_max)
+        finalEdges.resize(info1.quantity_max);
+
+    cv::cvtColor(largestMask, debugPoly, cv::COLOR_GRAY2BGR);
+
+    for (int i = 0; i < (int)approx.size(); i++)
+    {
+        cv::Point p1 = approx[i];
+        cv::Point p2 = approx[(i + 1) % approx.size()];
+
+        cv::line(debugPoly, p1, p2, cv::Scalar(0, 255, 255), 2);
+        cv::circle(debugPoly, p1, 4, cv::Scalar(0, 0, 255), -1);
+    }
+
+    return finalEdges;
+}
+
+// ===============================================================
+// MODE 2: PARALLEL LINE EDGE
+// ===============================================================
+
+static EdgeLine extendLineToROIWidth(const EdgeLine& inLine, cv::Size roiSize)
+{
+    EdgeLine out = inLine;
+
+    double ang = lineAngleDeg(inLine.p1, inLine.p2);
+
+    if (angleDiff180(ang, 0.0) <= 30.0)
+    {
+        double y = (inLine.p1.y + inLine.p2.y) * 0.5;
+
+        out.p1 = cv::Point2f(0.0f, static_cast<float>(y));
+        out.p2 = cv::Point2f(static_cast<float>(roiSize.width - 1), static_cast<float>(y));
+    }
+    else if (angleDiff180(ang, 90.0) <= 30.0)
+    {
+        double x = (inLine.p1.x + inLine.p2.x) * 0.5;
+
+        out.p1 = cv::Point2f(static_cast<float>(x), 0.0f);
+        out.p2 = cv::Point2f(static_cast<float>(x), static_cast<float>(roiSize.height - 1));
+    }
+    else
+    {
+        cv::Point2f d = inLine.p2 - inLine.p1;
+        double len = cv::norm(d);
+
+        if (len < 1.0)
+            return out;
+
+        d.x /= static_cast<float>(len);
+        d.y /= static_cast<float>(len);
+
+        cv::Point2f c = (inLine.p1 + inLine.p2) * 0.5f;
+
+        out.p1 = c - d * 1000.0f;
+        out.p2 = c + d * 1000.0f;
+
+        out.p1.x = std::max(0.0f, std::min(out.p1.x, static_cast<float>(roiSize.width - 1)));
+        out.p1.y = std::max(0.0f, std::min(out.p1.y, static_cast<float>(roiSize.height - 1)));
+        out.p2.x = std::max(0.0f, std::min(out.p2.x, static_cast<float>(roiSize.width - 1)));
+        out.p2.y = std::max(0.0f, std::min(out.p2.y, static_cast<float>(roiSize.height - 1)));
+    }
+
+    out.length = cv::norm(out.p2 - out.p1);
+    out.angle = lineAngleDeg(out.p1, out.p2);
+
+    return out;
+}
+
+static std::vector<EdgeLine> mergeParallelLines(
+        std::vector<EdgeLine> lines,
+        double dominantAngle,
+        const sv_vizbot_edge_count_args& info1)
+{
+    std::vector<EdgeLine> merged;
+
+    if (lines.empty())
+        return merged;
+
+    for (int i = 0; i < (int)lines.size(); i++)
+    {
+        lines[i].center_pos = lineCenterPositionAlongNormal(lines[i], dominantAngle);
+    }
+
+    std::sort(lines.begin(), lines.end(),
+         [](const EdgeLine& a, const EdgeLine& b)
+         {
+             return a.center_pos < b.center_pos;
+         });
+
+    std::vector<EdgeLine> group;
+
+    for (int i = 0; i < (int)lines.size(); i++)
+    {
+        if (group.empty())
+        {
+            group.push_back(lines[i]);
+            continue;
+        }
+
+        if (std::fabs(lines[i].center_pos - group.back().center_pos) <= info1.merge_distance)
+        {
+            group.push_back(lines[i]);
+        }
+        else
+        {
+            std::sort(group.begin(), group.end(), sortByLength);
+            merged.push_back(group[0]);
+
+            group.clear();
+            group.push_back(lines[i]);
+        }
+    }
+
+    if (!group.empty())
+    {
+        std::sort(group.begin(), group.end(), sortByLength);
+        merged.push_back(group[0]);
+    }
+
+    if (info1.quantity_max > 0 && (int)merged.size() > info1.quantity_max)
+        merged.resize(info1.quantity_max);
+
+    return merged;
+}
+
+static std::vector<EdgeLine> detectParallelLineEdges(
+        const cv::Mat& roiGray,
+        const sv_vizbot_edge_count_args& info1,
+        cv::Mat& cannyOut)
+{
+    std::vector<EdgeLine> rawLines;
+    std::vector<EdgeLine> finalLines;
+
+    cv::Mat blurImg;
+    cv::GaussianBlur(roiGray, blurImg, cv::Size(3, 3), 0);
+
+    cv::Mat edges;
+    cv::Canny(blurImg, edges, info1.canny_low, info1.canny_high);
+
+    cannyOut = edges.clone();
+
+    std::vector<cv::Vec4i> houghLines;
+
+    cv::HoughLinesP(edges,
+                    houghLines,
+                    1,
+                    CV_PI / 180.0,
+                    info1.hough_threshold,
+                    info1.hough_min_line_len,
+                    info1.hough_max_gap);
+
+    for (int i = 0; i < (int)houghLines.size(); i++)
+    {
+        cv::Point2f p1(static_cast<float>(houghLines[i][0]), static_cast<float>(houghLines[i][1]));
+        cv::Point2f p2(static_cast<float>(houghLines[i][2]), static_cast<float>(houghLines[i][3]));
+
+        double len = cv::norm(p2 - p1);
+
+        if (len < info1.min_edge_length)
+            continue;
+
+        EdgeLine e;
+        e.p1 = p1;
+        e.p2 = p2;
+        e.length = len;
+        e.angle = lineAngleDeg(p1, p2);
+
+        rawLines.push_back(e);
+    }
+
+    if (rawLines.empty())
+        return finalLines;
+
+    double dominantAngle;
+
+    if (info1.expected_line_angle >= 0.0)
+        dominantAngle = normAngle180(info1.expected_line_angle);
+    else
+        dominantAngle = estimateDominantLineAngle(rawLines);
+
+    std::vector<EdgeLine> filtered;
+
+    for (int i = 0; i < (int)rawLines.size(); i++)
+    {
+        if (angleDiff180(rawLines[i].angle, dominantAngle) <= info1.angle_tolerance)
+        {
+            EdgeLine l = rawLines[i];
+
+            if (info1.extend_page_lines)
+                l = extendLineToROIWidth(l, roiGray.size());
+
+            l.center_pos = lineCenterPositionAlongNormal(l, dominantAngle);
+
+            filtered.push_back(l);
+        }
+    }
+
+    finalLines = mergeParallelLines(filtered, dominantAngle, info1);
+
+    return finalLines;
+}
+
+// ===============================================================
+// AUTO MODE DECISION
+// ===============================================================
+
+static int decideAutoMode(const cv::Mat& bin, const sv_vizbot_edge_count_args& info1)
+{
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(bin.clone(), contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+
+    double maxArea = 0.0;
+
+    for (int i = 0; i < (int)contours.size(); i++)
+    {
+        maxArea = std::max(maxArea, cv::contourArea(contours[i]));
+    }
+
+    double roiArea = static_cast<double>(bin.cols) * static_cast<double>(bin.rows);
+
+    if (maxArea > roiArea * info1.polygon_area_ratio_for_auto)
+        return 1;
+
+    return 2;
+}
+
+// ===============================================================
+// CORE EDGE COUNT EXECUTION
+// ===============================================================
+
+static double run_edge_count(
+        cv::Mat _img,
+        cv::Rect rt,
+        sv_vizbot_edge_count_args& info1,
+        cv::Mat& OverlayImage)
+{
+    if (_img.empty())
+        return -1;
+
+    initialise_overlay(_img, OverlayImage);
+
+    cv::Rect fullRt(0, 0, _img.cols, _img.rows);
+
+    if (rt.width <= 0 || rt.height <= 0)
+        rt = fullRt;
+
+    cv::Rect r = rt & fullRt;
+
+    if (r.width <= 0 || r.height <= 0)
+        return -1;
+
+    cv::Mat roiColor = _img(r).clone();
+    cv::Mat roiGray = makeGrayImage(roiColor);
+
+    if (roiGray.empty())
+        return -1;
+
+    cv::Mat bin;
+    cv::Mat largestMask;
+    cv::Mat debugPoly;
+    cv::Mat cannyOut;
+
+    std::vector<EdgeLine> finalEdges;
+
+    bin = makeThreshold(roiGray, info1);
+
+    int selectedMode = info1.edge_mode;
+
+    if (selectedMode == 0)
+    {
+        selectedMode = decideAutoMode(bin, info1);
+    }
+
+    if (selectedMode == 1)
+    {
+        finalEdges = detectOuterPolygonEdges(
+                    roiGray,
+                    info1,
+                    bin,
+                    largestMask,
+                    debugPoly);
+    }
+    else
+    {
+        finalEdges = detectParallelLineEdges(
+                    roiGray,
+                    info1,
+                    cannyOut);
+    }
+
+    int edgeCount = static_cast<int>(finalEdges.size());
+    info1.edge_count = edgeCount;
+    info1.pass = (edgeCount == info1.ok_edge_count);
+
+    cv::rectangle(
+        OverlayImage,
+        r,
+        cv::Scalar(255, 0, 0),
+        2);
+
+    for (int i = 0; i < edgeCount; i++)
+    {
+        cv::Point p1(
+            cvRound(finalEdges[i].p1.x) + r.x,
+            cvRound(finalEdges[i].p1.y) + r.y);
+
+        cv::Point p2(
+            cvRound(finalEdges[i].p2.x) + r.x,
+            cvRound(finalEdges[i].p2.y) + r.y);
+
+        cv::Scalar lineColor = (selectedMode == 1)
+            ? cv::Scalar(0, 255, 255)
+            : cv::Scalar(0, 0, 255);
+
+        cv::line(
+            OverlayImage,
+            p1,
+            p2,
+            lineColor,
+            2);
+
+        cv::circle(
+            OverlayImage,
+            p1,
+            4,
+            cv::Scalar(255, 0, 255),
+            -1);
+
+        cv::circle(
+            OverlayImage,
+            p2,
+            4,
+            cv::Scalar(255, 0, 255),
+            -1);
+
+        cv::Point mid(
+            (p1.x + p2.x) / 2,
+            (p1.y + p2.y) / 2);
+
+        cv::putText(
+            OverlayImage,
+            std::to_string(i + 1),
+            mid,
+            cv::FONT_HERSHEY_SIMPLEX,
+            0.65,
+            cv::Scalar(0, 255, 0),
+            2);
+    }
+
+    std::string modeText = (selectedMode == 1) ? "OUTER POLYGON EDGE" : "PARALLEL LINE EDGE";
+    std::string statusText = info1.pass ? "OK" : "NG";
+
+    cv::putText(
+        OverlayImage,
+        "Mode : " + modeText,
+        cv::Point(r.x + 20, r.y + 35),
+        cv::FONT_HERSHEY_SIMPLEX,
+        0.8,
+        cv::Scalar(255, 255, 0),
+        2);
+
+    cv::putText(
+        OverlayImage,
+        "Detected : " + std::to_string(edgeCount),
+        cv::Point(r.x + 20, r.y + 70),
+        cv::FONT_HERSHEY_SIMPLEX,
+        0.8,
+        info1.pass ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255),
+        2);
+
+    cv::putText(
+        OverlayImage,
+        "Required : " + std::to_string(info1.ok_edge_count),
+        cv::Point(r.x + 20, r.y + 105),
+        cv::FONT_HERSHEY_SIMPLEX,
+        0.8,
+        cv::Scalar(0, 255, 255),
+        2);
+
+    cv::putText(
+        OverlayImage,
+        "Judge : " + statusText,
+        cv::Point(r.x + 20, r.y + 140),
+        cv::FONT_HERSHEY_SIMPLEX,
+        0.8,
+        info1.pass ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255),
+        2);
+
+    for (int i = 0; i < edgeCount; i++)
+    {
+        char buf[256];
+        std::snprintf(
+            buf,
+            sizeof(buf),
+            "E%d Len=%.1f Ang=%.1f",
+            i + 1,
+            finalEdges[i].length,
+            finalEdges[i].angle);
+
+        cv::putText(
+            OverlayImage,
+            buf,
+            cv::Point(r.x + 20, r.y + 180 + i * 25),
+            cv::FONT_HERSHEY_SIMPLEX,
+            0.55,
+            cv::Scalar(255, 0, 255),
+            2);
+    }
+
+    if (info1.display)
+    {
+        try {
+            cv::Mat roiDisp, binDisp, overlayDisp;
+            cv::resize(roiGray, roiDisp, cv::Size(700, 500));
+            cv::imshow("01_ROI_GRAY", roiDisp);
+
+            cv::resize(bin, binDisp, cv::Size(700, 500));
+            cv::imshow("02_BINARY", binDisp);
+
+            if (selectedMode == 1)
+            {
+                if (!largestMask.empty())
+                {
+                    cv::Mat maskDisp;
+                    cv::resize(largestMask, maskDisp, cv::Size(700, 500));
+                    cv::imshow("03_LARGEST_MASK", maskDisp);
+                }
+
+                if (!debugPoly.empty())
+                {
+                    cv::Mat polyDisp;
+                    cv::resize(debugPoly, polyDisp, cv::Size(700, 500));
+                    cv::imshow("04_POLYGON_DEBUG", polyDisp);
+                }
+            }
+            else
+            {
+                if (!cannyOut.empty())
+                {
+                    cv::Mat cannyDisp;
+                    cv::resize(cannyOut, cannyDisp, cv::Size(700, 500));
+                    cv::imshow("03_PAGE_CANNY", cannyDisp);
+                }
+            }
+
+            cv::resize(OverlayImage, overlayDisp, cv::Size(1200, 700));
+            cv::imshow("05_FINAL_EDGE_OVERLAY", overlayDisp);
+        } catch (...) {
+            // Ignore GUI errors in headless mode
+        }
+    }
+
+    return info1.pass ? 1.0 : -1.0;
+}
+
+double edge_count_calib(
+        cv::Mat _img,
+        cv::Rect rt,
+        sv_vizbot_edge_count_args& info1,
+        cv::Mat& OverlayImage)
+{
+    return run_edge_count(_img, rt, info1, OverlayImage);
+}
+
+double edge_count_infer(
+        cv::Mat _img,
+        cv::Rect rt,
+        sv_vizbot_edge_count_args& info1,
+        cv::Mat& OverlayImage)
+{
+    return run_edge_count(_img, rt, info1, OverlayImage);
+}
+
+double edge_count_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx)
+{
+    (void)camera_info1;
+
+    if (_img.empty() || ftri == nullptr)
+    {
+        decision = false;
+        return -1;
+    }
+
+    sv_vizbot_edge_count_archive_struct* program_info1_ptr = nullptr;
+    get_current_program_info(program_info1_ptr, ftri, is_calib, frame_idx);
+
+    if (program_info1_ptr == nullptr)
+    {
+        decision = false;
+        return -1;
+    }
+
+    sv_vizbot_edge_count_args& info1 =
+        program_info1_ptr->sv_vizbot_edge_count_info1;
+
+    // Extract cParams (with default fallbacks)
+    if (ftri->cParam.size() > 0)
+        info1.thresh_min = clamp_int(static_cast<int>(ftri->cParam[0]), 0, 255);
+    if (ftri->cParam.size() > 1)
+        info1.thresh_max = clamp_int(static_cast<int>(ftri->cParam[1]), 0, 255);
+    if (ftri->cParam.size() > 2)
+        info1.quantity_max = std::max(1, static_cast<int>(ftri->cParam[2]));
+    if (ftri->cParam.size() > 3)
+        info1.ok_edge_count = std::max(1, static_cast<int>(ftri->cParam[3]));
+    if (ftri->cParam.size() > 4)
+        info1.min_edge_length = std::max(1, static_cast<int>(ftri->cParam[4]));
+    if (ftri->cParam.size() > 5)
+        info1.reverse_range = (static_cast<int>(ftri->cParam[5]) != 0);
+    if (ftri->cParam.size() > 6)
+        info1.display = (static_cast<int>(ftri->cParam[6]) != 0);
+    if (ftri->cParam.size() > 7)
+        info1.edge_mode = clamp_int(static_cast<int>(ftri->cParam[7]), 0, 2);
+
+    cv::Rect targetRt = rt;
+    const cv::Rect frame(0, 0, _img.cols, _img.rows);
+
+    if (is_calib)
+    {
+        if (targetRt.width <= 0 || targetRt.height <= 0)
+            targetRt = frame;
+        info1.roi = targetRt;
+    }
+    else
+    {
+        const int camIdx = clamp_int(ftri->cam_id - 1, 0, NoOfCamera_for_subprogram - 1);
+        const sv_vizbot_edge_count_args& calibInfo =
+            sv_vizbot_edge_count_calib_archive_arr[camIdx].sv_vizbot_edge_count_info1;
+        if (calibInfo.roi.width > 0 && calibInfo.roi.height > 0)
+            targetRt = calibInfo.roi;
+    }
+
+    double output_val = run_edge_count(_img, targetRt, info1, OverlayImage);
+
+    set_ftri_mparams(output_val, ftri, decision, is_calib, OUTPUT_TRUE_FALSE);
+
+    return output_val;
+}
+
+double templatefn_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx)
+{
+    return edge_count_caller(_img, rt, camera_info1, OverlayImage, ftri, decision, is_calib, frame_idx);
+}
+
+double sv_LH_RH_Seg_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx)
+{
+    return edge_count_caller(_img, rt, camera_info1, OverlayImage, ftri, decision, is_calib, frame_idx);
+}
+
+} // namespace ns_sv_vizbot_edge_count

@@ -1,0 +1,969 @@
+#include "sv_contour_match.h"
+
+sv_contour_match_archive_struct sv_contour_match_calib_archive_arr[NoOfCamera_for_subprogram];
+sv_contour_match_archive_struct sv_contour_match_infer_archive_arr[NoOfParts_for_subprogram];
+
+namespace ns_sv_contour_match{
+
+string xmlSnippet;
+
+enum ftri_mode{
+    OUTPUT_MM = 1,
+    OUTPUT_PIX = 2,
+    OUTPUT_TRUE_FALSE = 3
+};
+
+int set_ftri_mparams_in_mm(double output_val, features* ftri, bool& decision, bool is_calib){
+
+    double Width = output_val;
+    ftri->mParam[0]=double(Width);
+    if(is_calib){
+        ftri->iParam[2]=ftri->mParam[0];
+    }
+    if(abs(ftri->iParam[2]) > 0){
+        ftri->mParam[1]=(ftri->mParam[0]*ftri->cParam[0])/ftri->iParam[2];
+    } else {
+        ftri->mParam[1]=0;
+    }
+    if(ftri->mParam[1]<ftri->min||ftri->mParam[1]>ftri->max) {
+        ftri->decision=false;
+        decision=false;
+        ftri->defectCount++;
+    } else {
+        ftri->decision=true;
+    }
+    return 1;
+
+}
+
+int set_ftri_mparams_in_pixel(double output_val, features* ftri, bool& decision, bool is_calib){
+
+    double Width = output_val;
+    ftri->mParam[0] = double(Width);
+    ftri->mParam[1] = ftri->mParam[0];
+    if(ftri->mParam[1] < ftri->min || ftri->mParam[1] > ftri->max) {
+        ftri->decision = false;
+        decision = false;
+        ftri->defectCount++;
+    } else {
+        ftri->decision = true;
+    }
+    return 1;
+
+}
+
+int set_ftri_mparams_as_true_false(double output_val, features* ftri, bool& decision, bool is_calib){
+
+    double Width = output_val;
+    ftri->mParam[0] = double(Width);
+    ftri->mParam[1] = double(Width);
+    if(ftri->mParam[1] <= 0){
+        ftri->decision = false;
+        decision = false;
+        ftri->defectCount++;
+    } else {
+        ftri->decision = true;
+    }
+    return 1;
+
+}
+
+int set_ftri_mparams(double output_val, features* ftri, bool& decision, bool is_calib, int mode){
+
+    if(mode == OUTPUT_MM){
+        set_ftri_mparams_in_mm(output_val, ftri, decision, is_calib);
+    } else if(mode == OUTPUT_PIX){
+        set_ftri_mparams_in_pixel(output_val, ftri, decision, is_calib);
+    } else if(mode == OUTPUT_TRUE_FALSE) {
+        set_ftri_mparams_as_true_false(output_val, ftri, decision, is_calib);
+    } else {
+        set_ftri_mparams_as_true_false(output_val, ftri, decision, is_calib);
+    }
+
+    return 1;
+}
+
+void get_current_program_info(sv_contour_match_archive_struct*& info1_out, features* ftri, bool is_calib, int frame_idx){
+
+    if(is_calib){
+        int idx = ftri->cam_id-1;
+        if(idx >= NoOfCamera_for_subprogram){
+            cout << "sv_contour_match error : idx >= NoOfCamera_for_subprogram" << endl;
+            idx = 0;
+        }
+        info1_out = &sv_contour_match_calib_archive_arr[idx];
+    } else {
+        int idx = frame_idx;
+        if(idx >= NoOfParts_for_subprogram){
+            cout << "sv_contour_match error : idx >= NoOfParts_for_subprogram" << endl;
+            idx = 0;
+        }
+        info1_out = &sv_contour_match_infer_archive_arr[idx];
+    }
+
+    return;
+}
+
+int getBiggestRegion(Mat stats, vector<int> valid_labels){
+
+    int req_label = -1;
+    int max_area = -1;
+    for(int idx = 0; idx < valid_labels.size(); idx++){
+        int l = valid_labels[idx];
+        int area = stats.at<int>(l, CC_STAT_AREA);
+        if(area > max_area){
+            max_area = area;
+            req_label = l;
+        }
+    }
+
+    return req_label;
+}
+
+int findBiggestContour(vector<vector<Point>> contours, vector<int> valid_labels){
+    int req_label = -1;
+    double max_area = -1;
+    //    cout << valid_labels.size() << endl;
+    for(int idx = 0; idx < valid_labels.size(); idx++){
+        int i = valid_labels[idx];
+        double area = contourArea(contours[i]);
+        //        cout << i << " : " << area << endl;
+        if(area > max_area){
+            max_area = area;
+            req_label = i;
+        }
+    }
+    return req_label;
+}
+
+void display_img(string window_name, Mat img, Size size){
+    (void)window_name;
+    (void)img;
+    (void)size;
+}
+
+
+
+static void to_gray_safe(const cv::Mat& src, cv::Mat& gray)
+{
+    if (src.channels() == 1)
+        gray = src.clone();
+    else
+        cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
+}
+
+
+
+static void apply_morph(const cv::Mat& src, cv::Mat& dst,
+                        int morphMode, int ksize)
+{
+    // 0 = NO morph (bypass)
+    if (morphMode == 0)
+    {
+        dst = src.clone();
+        return;
+    }
+
+    // map ksize → odd kernel size (strength levels)
+    // 1→3, 2→5, 3→7, 4→9, 5→11 ...
+    int k = std::max(1, ksize);
+    k = 2 * k + 1;
+
+    cv::Mat K = cv::getStructuringElement(
+                    cv::MORPH_ELLIPSE,
+                    cv::Size(k,k));
+
+    if (morphMode == 1)          // OPEN  → remove noise / thin edges
+        cv::morphologyEx(src, dst, cv::MORPH_OPEN,  K);
+
+    else if (morphMode == 2)     // CLOSE → fill gaps / connect edges
+        cv::morphologyEx(src, dst, cv::MORPH_CLOSE, K);
+
+    else                          // fallback
+        dst = src.clone();
+}
+
+
+static void preprocess_for_edges(const cv::Mat& srcColor,
+                                 const sv_contour_match_args& info,
+                                 cv::Mat& edgeImg)
+{
+    edgeImg.release();
+
+    // ---------------- GRAYSCALE ----------------
+    cv::Mat gray;
+    to_gray_safe(srcColor, gray);
+
+    if (info.useHistEq)
+        cv::equalizeHist(gray, gray);
+
+    // ---------------- MORPH ----------------
+    cv::Mat grayMorph;
+    apply_morph(gray, grayMorph, info.morphMode, info.kernelSize);
+
+    grayMorph.convertTo(grayMorph, CV_8U);
+
+    cv::Mat thr;
+
+    // =====================================================
+    //   MANUAL + BAND MODE
+    //   (AUTO MODE only when BOTH are OFF)
+    // =====================================================
+    if (info.useBand || info.manualThresh != -1)
+    {
+        // ---------------- BAND THRESH ----------------
+        if (info.useBand)
+        {
+            int tmin = std::min(info.bandMin, info.bandMax);
+            int tmax = std::max(info.bandMin, info.bandMax);
+
+            cv::Mat lowMask, highMask;
+
+            // v >= tmin
+            cv::threshold(grayMorph, lowMask,
+                          tmin - 1, 255, cv::THRESH_BINARY);
+
+            // v <= tmax
+            cv::threshold(grayMorph, highMask,
+                          tmax, 255, cv::THRESH_BINARY_INV);
+
+            // inside band → 255 | outside → 0
+            cv::bitwise_and(lowMask, highMask, thr);
+
+            cv::putText(thr,
+                "BAND THR [" + std::to_string(tmin) +
+                "," + std::to_string(tmax) + "]",
+                cv::Point(15,30),
+                cv::FONT_HERSHEY_SIMPLEX, 0.75,
+                cv::Scalar(255), 2);
+        }
+        // ---------------- SINGLE MANUAL THRESH ----------------
+        else
+        {
+            int T = std::abs(info.manualThresh);
+            int mode = (info.manualThresh < 0)
+                     ? cv::THRESH_BINARY_INV
+                     : cv::THRESH_BINARY;
+
+            cv::threshold(grayMorph, thr, T, 255, mode);
+        }
+
+        // =================================================
+        //   🔴 IMPORTANT — PRODUCE EDGES FROM BINARY MASK
+        // =================================================
+        cv::Canny(thr, edgeImg, 60, 180);
+
+        // final dilation to stabilise edges
+        cv::Mat K = cv::getStructuringElement(
+                        cv::MORPH_ELLIPSE,
+                        cv::Size(3,3));
+
+        cv::dilate(edgeImg, edgeImg, K);
+
+        return;     // skip AUTO branch
+    }
+
+    // =====================================================
+    //   AUTO MODE  (unchanged from your logic)
+    // =====================================================
+    int lowThr  = 60;
+    int highThr = 180;
+
+    if (info.sense == 0)
+    {
+        lowThr = 80;
+        highThr = 220;
+    }
+    else if (info.sense == 2)
+    {
+        lowThr = 40;
+        highThr = 120;
+    }
+
+    if (info.contourMethod == 1)
+    {
+        lowThr  = int(lowThr  * 1.3);
+        highThr = int(highThr * 1.3);
+    }
+    else if (info.contourMethod == 2)
+    {
+        cv::Scalar meanVal, stdVal;
+        cv::meanStdDev(grayMorph, meanVal, stdVal);
+
+        double m = meanVal[0];
+        lowThr   = std::max(20, int(0.66 * m));
+        highThr  = std::max(lowThr+10, int(1.5 * m));
+    }
+
+    cv::Canny(grayMorph, edgeImg, lowThr, highThr);
+
+    cv::putText(edgeImg, "AUTO MODE",
+        cv::Point(15,30),
+        cv::FONT_HERSHEY_SIMPLEX, 0.75,
+        cv::Scalar(255), 2);
+
+    // final dilation
+    cv::Mat K = cv::getStructuringElement(
+                    cv::MORPH_ELLIPSE,
+                    cv::Size(3,3));
+
+    cv::dilate(edgeImg, edgeImg, K);
+}
+
+
+static bool extract_ranked_contour(
+        const cv::Mat& edgeImg,
+        std::vector<cv::Point>& contourOut,
+        int rank)     // 1=largest, 2=second, 3=third...
+{
+    contourOut.clear();
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(edgeImg, contours,
+                     cv::RETR_EXTERNAL,
+                     cv::CHAIN_APPROX_NONE);
+
+    if (contours.empty())
+        return false;
+
+    // ---- sort by area descending ----
+    struct Item { double area; int idx; };
+    std::vector<Item> list;
+
+    for (int i = 0; i < (int)contours.size(); ++i)
+    {
+        double a = fabs(cv::contourArea(contours[i]));
+        if (a > 5.0)     // reject tiny specks
+            list.push_back({a,i});
+    }
+
+    if (list.empty())
+        return false;
+
+    std::sort(list.begin(), list.end(),
+              [](const Item &A, const Item &B)
+              { return A.area > B.area; });
+
+    // clamp rank
+    int k = std::max(1, rank);
+    if (k > (int)list.size())
+        k = list.size();
+
+    int useIdx = list[k-1].idx;
+
+    contourOut = contours[useIdx];
+
+    return (!contourOut.empty());
+}
+
+
+static double compute_contour_similarity_tolerant(
+        const std::vector<cv::Point>& templateContour,
+        const cv::Mat& testEdgeDilated,
+        int searchRadius)   // USER-CONTROLLED tolerance (pixels)
+{
+    if (templateContour.empty() || testEdgeDilated.empty())
+        return 0.0;
+
+    int matched = 0;
+    int total   = (int)templateContour.size();
+
+    for (const cv::Point& p : templateContour)
+    {
+        bool found = false;
+
+        // SEARCH IN LOCAL NEIGHBORHOOD (SHAPE-INDEPENDENT)
+        for (int dy = -searchRadius; dy <= searchRadius && !found; ++dy)
+        {
+            int yy = p.y + dy;
+            if (yy < 0 || yy >= testEdgeDilated.rows)
+                continue;
+
+            for (int dx = -searchRadius; dx <= searchRadius && !found; ++dx)
+            {
+                int xx = p.x + dx;
+                if (xx < 0 || xx >= testEdgeDilated.cols)
+                    continue;
+
+                if (testEdgeDilated.at<uchar>(yy, xx) > 0)
+                {
+                    found = true;   // we found at least 1 match for this point
+                }
+            }
+        }
+
+        if (found)
+            matched++;   // count this template point ONCE
+    }
+
+    if (total == 0)
+        return 0.0;
+
+    double similarity = 100.0 * double(matched) / double(total);
+
+    // safety clamp
+    if (similarity > 100.0) similarity = 100.0;
+    if (similarity <   0.0) similarity = 0.0;
+
+    return similarity;
+}
+static std::vector<cv::Point>
+
+
+
+make_closed_contour(const std::vector<cv::Point>& c)
+{
+    if (c.empty())
+        return c;
+
+    std::vector<cv::Point> out = c;
+
+    // force closure so Hu moments become rotation-tolerant
+    if (out.front() != out.back())
+        out.push_back(out.front());
+
+    return out;
+}
+
+
+
+double sv_contour_match_calib(cv::Mat _img,
+                              cv::Rect rt,
+                              sv_contour_match_args& info,
+                              cv::Mat& OverlayImage)
+{
+    if (_img.empty())
+        return -1;
+
+    cv::Rect r = rt & cv::Rect(0, 0, _img.cols, _img.rows);
+    if (r.width <= 0 || r.height <= 0)
+        return -1;
+
+    // ---- Overlay ----
+    if (_img.channels() == 1)
+        cv::cvtColor(_img, OverlayImage, cv::COLOR_GRAY2BGR);
+    else
+        OverlayImage = _img.clone();
+
+    // Work on ROI (color)
+    cv::Mat roiColor = OverlayImage(r).clone();
+
+    // ---- Preprocess → edges ----
+    cv::Mat edgeImg;
+    preprocess_for_edges(roiColor, info, edgeImg);
+
+    // ---- Extract ranked contour ----
+    std::vector<cv::Point> tmpl;
+    if (!extract_ranked_contour(edgeImg, tmpl, info.contourRank))
+    {
+        std::cout << "[CALIB] ranked contour not found\n";
+        info.templateValid = false;
+        return -1;
+    }
+
+    // Close contour for Hu moments stability (same as before)
+    info.templateContour = make_closed_contour(tmpl);
+    info.templateValid   = true;
+    info.lastSimilarity  = 100.0;
+
+    // ---- Draw stored template on overlay ----
+    cv::Mat overlayROI = OverlayImage(r);
+    for (const auto& p : info.templateContour)
+        cv::circle(overlayROI, p, 1, cv::Scalar(0, 255, 0), -1);
+
+    std::cout << "[CALIB] stored pts=" << info.templateContour.size() << "\n";
+    return 1;
+}
+
+
+// =========================================================
+// 🔹 PCA major–axis orientation
+// =========================================================
+static double pca_major_axis_angle(const std::vector<cv::Point>& pts)
+{
+    if (pts.size() < 3)
+        return 0.0;
+
+    cv::Mat data((int)pts.size(), 2, CV_64F);
+    for (int i = 0; i < (int)pts.size(); ++i)
+    {
+        data.at<double>(i,0) = pts[i].x;
+        data.at<double>(i,1) = pts[i].y;
+    }
+
+    cv::PCA pca(data, cv::Mat(), cv::PCA::DATA_AS_ROW);
+
+    cv::Vec2d v = pca.eigenvectors.row(0);
+    return std::atan2(v[1], v[0]);   // radians
+}
+
+// =========================================================
+// 🔹 Rigid rotation about a given center
+// =========================================================
+static std::vector<cv::Point>
+rotate_contour(const std::vector<cv::Point>& pts,
+               double angle,
+               const cv::Point2d& center)
+{
+    std::vector<cv::Point> out;
+    out.reserve(pts.size());
+
+    double c = std::cos(angle);
+    double s = std::sin(angle);
+
+    for (auto& p : pts)
+    {
+        double x = p.x - center.x;
+        double y = p.y - center.y;
+
+        double xr =  x*c - y*s + center.x;
+        double yr =  x*s + y*c + center.y;
+
+        out.emplace_back(cv::Point(cvRound(xr), cvRound(yr)));
+    }
+    return out;
+}
+
+// =========================================================
+// 🔹 Uniform scale about centroid
+// =========================================================
+static std::vector<cv::Point>
+scale_contour(const std::vector<cv::Point>& pts,
+              double scale,
+              const cv::Point2d& center)
+{
+    std::vector<cv::Point> out;
+    out.reserve(pts.size());
+
+    for (auto& p : pts)
+    {
+        double x = center.x + (p.x - center.x) * scale;
+        double y = center.y + (p.y - center.y) * scale;
+        out.emplace_back(cv::Point(cvRound(x), cvRound(y)));
+    }
+    return out;
+}
+
+
+// =========================================================
+// 🔹 MAIN INFERENCE FUNCTION (UPDATED)
+// =========================================================
+double sv_contour_match_infer(cv::Mat _img,
+                              cv::Rect rt,
+                              sv_contour_match_args& info,
+                              cv::Mat& OverlayImage)
+{
+    // ---- safety ----
+    if (_img.empty())
+        return -1;
+
+    cv::Rect r = rt & cv::Rect(0, 0, _img.cols, _img.rows);
+    if (r.width <= 0 || r.height <= 0)
+        return -1;
+
+    if (!info.templateValid || info.templateContour.empty())
+        return -1;
+
+    // ---- overlay ----
+    if (_img.channels() == 1)
+        cv::cvtColor(_img, OverlayImage, cv::COLOR_GRAY2BGR);
+    else
+        OverlayImage = _img.clone();
+
+    cv::Mat roiColor = OverlayImage(r).clone();
+
+    // ---- edges ----
+    cv::Mat edgeImg;
+    preprocess_for_edges(roiColor, info, edgeImg);
+
+    // ---- ranked contour ----
+    std::vector<cv::Point> test;
+    if (!extract_ranked_contour(edgeImg, test, info.contourRank))
+    {
+        std::cout << "[INFER] ranked contour not found\n";
+        return -1;
+    }
+
+    // ---- close contour (stability) ----
+    std::vector<cv::Point> testClosed = make_closed_contour(test);
+
+
+    // =====================================================
+    // 1) 🔹 CENTROID NORMALIZATION
+    // =====================================================
+    cv::Moments mTmpl = cv::moments(info.templateContour);
+    cv::Moments mTest = cv::moments(testClosed);
+
+    if (mTmpl.m00 == 0 || mTest.m00 == 0)
+        return -1;
+
+    cv::Point2d cTmpl(mTmpl.m10/mTmpl.m00,
+                      mTmpl.m01/mTmpl.m00);
+
+    cv::Point2d cTest(mTest.m10/mTest.m00,
+                      mTest.m01/mTest.m00);
+
+
+    // =====================================================
+    // 2) 🔹 PCA MAJOR-AXIS ALIGNMENT (rotation invariance)
+    // =====================================================
+    double angTmpl = pca_major_axis_angle(info.templateContour);
+    double angTest = pca_major_axis_angle(testClosed);
+
+    double dAng = angTest - angTmpl;
+
+    std::vector<cv::Point> testAligned =
+        rotate_contour(testClosed, -dAng, cTest);
+
+    // also try 180° head/tail swap
+    std::vector<cv::Point> testAligned180 =
+        rotate_contour(testAligned, CV_PI, cTest);
+
+
+    // =====================================================
+    // 3) 🔹 SCALE NORMALIZATION (area-based)
+    // =====================================================
+    double tmplArea = std::fabs(cv::contourArea(info.templateContour));
+    double testArea = std::fabs(cv::contourArea(testAligned));
+
+    double scale = 1.0;
+    if (tmplArea > 1e-6 && testArea > 1e-6)
+        scale = std::sqrt(tmplArea / testArea);
+
+    std::vector<cv::Point> testScaled =
+        scale_contour(testAligned, scale, cTest);
+
+    std::vector<cv::Point> testScaled180 =
+        scale_contour(testAligned180, scale, cTest);
+
+
+    // =====================================================
+    // 4) 🔹 MATCH-SHAPES (forward + reversed)
+    // =====================================================
+    auto eval_match = [&](const std::vector<cv::Point>& cont)
+    {
+        std::vector<cv::Point> rev = cont;
+        std::reverse(rev.begin(), rev.end());
+
+        double d1 = cv::matchShapes(info.templateContour,
+                                    cont,
+                                    cv::CONTOURS_MATCH_I1,
+                                    0);
+
+        double d2 = cv::matchShapes(info.templateContour,
+                                    rev,
+                                    cv::CONTOURS_MATCH_I1,
+                                    0);
+
+        return std::min(d1, d2);
+    };
+
+    double dA    = eval_match(testScaled);
+    double dA180 = eval_match(testScaled180);
+
+    double diffScore = std::min(dA, dA180);
+
+
+    // =====================================================
+    // 5) 🔹 SIMILARITY SCORE (UNCHANGED)
+    // =====================================================
+    double similarity = 100.0 * std::exp(-4.0 * diffScore);
+    similarity = std::max(0.0, std::min(100.0, similarity));
+
+
+    // =====================================================
+    // 6) 🔹 PROPORTION CHECK (AFTER SCALE-NORMALIZE)
+    // =====================================================
+    double tmplPer = cv::arcLength(info.templateContour, true);
+
+    double testAreaN = std::fabs(cv::contourArea(testScaled));
+    double testPerN  = cv::arcLength(testScaled, true);
+
+    double area_ratio = (tmplArea > 1e-6) ? (testAreaN / tmplArea) : 1.0;
+    double peri_ratio = (tmplPer  > 1e-6) ? (testPerN  / tmplPer ) : 1.0;
+
+    // slightly relaxed since tilt changes local projection
+    bool proportion_bad =
+        (area_ratio < 0.80 || area_ratio > 1.20) ||
+        (peri_ratio < 0.80 || peri_ratio > 1.20);
+
+    if (proportion_bad)
+        similarity *= 0.5;
+
+
+    // =====================================================
+    // 7) 🔹 PASS / FAIL (UNCHANGED)
+    // =====================================================
+    info.lastSimilarity = similarity;
+    bool isOk = (similarity >= info.similarityThreshold);
+
+
+    // =====================================================
+    // 8) 🔹 OVERLAY (draw real contour — unchanged)
+    // =====================================================
+    cv::Mat overlayROI = OverlayImage(r);
+
+    for (const auto& p : info.templateContour)
+        cv::circle(overlayROI, p, 1, cv::Scalar(0,255,0), -1);
+
+    for (const auto& p : test)
+        cv::circle(overlayROI, p, 1, cv::Scalar(0,0,255), -1);
+
+    char buf[128];
+    std::snprintf(buf, sizeof(buf),
+                  "Sim=%.1f Thr=%.1f",
+                  similarity,
+                  info.similarityThreshold);
+
+    cv::putText(OverlayImage, buf,
+                cv::Point(20,120),
+                cv::FONT_HERSHEY_DUPLEX,
+                2.0,
+                cv::Scalar(255,255,0),
+                4);
+
+    cv::putText(OverlayImage,
+                (isOk ? "PASS" : "FAIL"),
+                cv::Point(20,170),
+                cv::FONT_HERSHEY_DUPLEX,
+                2.0,
+                (isOk ? cv::Scalar(0,255,0)
+                      : cv::Scalar(0,0,255)),
+                4);
+
+
+    std::cout
+        << "[INFER PCA+SCALE] "
+        << "diff=" << diffScore
+        << " sim=" << similarity
+        << " areaR=" << area_ratio
+        << " periR=" << peri_ratio
+        << " isOk=" << isOk
+        << "\n";
+
+    return isOk ? 1 : -1;
+}
+
+
+double sv_contour_match_caller(cv::Mat _img,
+                               cv::Rect rt,
+                               common_variables1_args& camera_info1,
+                               cv::Mat& OverlayImage,
+                               features* ftri,
+                               bool& decision,
+                               bool is_calib,
+                               int frame_idx)
+{
+    std::cout << "\n================ CONTOUR MATCH CALLER =================\n";
+    std::cout << "CALLER: is_calib=" << is_calib
+              << " frame_idx=" << frame_idx
+              << " cam_id=" << ftri->cam_id << "\n";
+
+    // ---- Get program info pointer ----
+    sv_contour_match_archive_struct* program_info_ptr;
+    get_current_program_info(program_info_ptr,
+                             ftri,
+                             is_calib,
+                             frame_idx);
+
+    sv_contour_match_args& info =
+        program_info_ptr->sv_contour_match_info1;
+    // ---- BAND THRESH PARAMS ----
+    // Default: band OFF → goes to AUTO unless manualThresh is set
+    info.useBand = false;
+
+    if (ftri->rParamMin.size() > 0 &&
+        ftri->rParamMax.size() > 0 &&
+        ftri->rParamMin[0].size() == 1 &&
+        ftri->rParamMax[0].size() == 1)
+    {
+        int bmin = (int)ftri->rParamMin[0][0];
+        int bmax = (int)ftri->rParamMax[0][0];
+
+        // Enable band only if it is a *valid* range
+        if (bmin < bmax)
+        {
+            info.bandMin = bmin;
+            info.bandMax = bmax;
+            info.useBand = true;
+
+            std::cout << "[CALLER] BandThresh ENABLED Min="
+                      << info.bandMin
+                      << " Max=" << info.bandMax << "\n";
+        }
+        else
+        {
+            // invalid / equal / reversed band → ignore → AUTO mode
+            info.useBand = false;
+            std::cout << "[CALLER] BandThresh DISABLED (bmin>=bmax), using AUTO\n";
+        }
+    }
+    else
+    {
+        info.useBand = false; // no rParam → AUTO
+    }
+
+    // ---- Load dParam tuning params ----
+    if (ftri->dParam.size() >= 6)
+    {
+        // Dropdown values are text; convert here for the numeric options.
+        info.sense         = ftri->dParam[0].toDouble();
+        info.contourMethod = ftri->dParam[1].toDouble();
+        info.morphMode     = ftri->dParam[2].toDouble();
+        info.kernelSize    = ftri->dParam[3].toDouble();
+        info.useHistEq     = (ftri->dParam[4].toDouble() != 0);
+
+        // 🔹 new param
+        info.contourRank   = std::max(1, ftri->dParam[5].toInt());
+    }
+
+    // ---- Load cParam thresholds ----
+//    if (ftri->cParam.size() >= 2)
+//    {
+//        info.similarityThreshold = ftri->cParam[0];
+
+//        double uiThr = ftri->cParam[1];
+
+//        // AUTO → MANUAL lock
+//        if (uiThr != 0)
+//        {
+//            info.manualThresh = (int)uiThr;
+//            info.manualLocked = true;
+//        }
+
+//        std::cout << "UI PARAMS -> thr="
+//                  << info.similarityThreshold
+//                  << " manual=" << info.manualThresh
+//                  << " locked=" << info.manualLocked << "\n";
+//    }
+
+    double output_val = -1;
+
+    // ---- CALIBRATION ----
+    if (is_calib)
+    {
+        std::cout << "CALLER: CALIB BRANCH\n";
+
+        output_val = sv_contour_match_calib(_img,
+                                            rt,
+                                            info,
+                                            OverlayImage);
+
+        int camIdx =
+            std::max(0,
+            std::min(ftri->cam_id - 1,
+                     NoOfCamera_for_subprogram - 1));
+
+        sv_contour_match_calib_archive_arr[camIdx]
+            .sv_contour_match_info1 = info;
+        // --- ensure band params are stored in archive also ---
+        sv_contour_match_calib_archive_arr[camIdx]
+            .sv_contour_match_info1.bandMin  = info.bandMin;
+
+        sv_contour_match_calib_archive_arr[camIdx]
+            .sv_contour_match_info1.bandMax  = info.bandMax;
+
+        sv_contour_match_calib_archive_arr[camIdx]
+            .sv_contour_match_info1.useBand  = info.useBand;
+
+
+        std::cout << "CALIB STORED @ camIdx = "
+                  << camIdx << "\n";
+    }
+
+    // ---- INFERENCE ----
+    else
+    {
+        std::cout << "CALLER: INFER BRANCH\n";
+
+        int camIdx =
+            std::max(0,
+            std::min(ftri->cam_id - 1,
+                     NoOfCamera_for_subprogram - 1));
+
+        const sv_contour_match_args& calibInfo =
+            sv_contour_match_calib_archive_arr[camIdx]
+                .sv_contour_match_info1;
+
+        // 🔁 load only calib master data
+        info.templateContour = calibInfo.templateContour;
+        info.templateValid   = calibInfo.templateValid;
+        info.manualThresh    = calibInfo.manualThresh;
+        info.manualLocked    = calibInfo.manualLocked;
+
+        // --- restore band params from calib ---
+        info.bandMin  = calibInfo.bandMin;
+        info.bandMax  = calibInfo.bandMax;
+        info.useBand  = calibInfo.useBand;
+
+
+        output_val = sv_contour_match_infer(_img,
+                                            rt,
+                                            info,
+                                            OverlayImage);
+    }
+
+    // ---- FINAL DECISION ----
+    set_ftri_mparams(output_val,
+                     ftri,
+                     decision,
+                     is_calib,
+                     OUTPUT_TRUE_FALSE);
+
+    std::cout << "CALLER: output_val="
+              << output_val
+              << " decision=" << decision << "\n";
+
+    std::cout << "================ END CONTOUR MATCH CALLER =================\n";
+
+    return 1;
+}
+
+
+
+}
+
+// below is the sample code to use this class in main.cpp; update this code according to your changes
+
+
+/*
+
+
+
+#------------------------ Sample 1. Measure MeasureDimension caller -----------------
+
+#include "sv_contour_match.h"
+double Measure_caller(Mat _img, Rect rt, Mat& OverlayImage, string img_name){
+    Measure(_img, rt, OverlayImage, ns_sv_contour_match::xmlSnippet);
+    return 1;
+}
+
+double MeasureDimension_caller(Mat _img, Rect rt, Mat& OverlayImage, string img_name){
+    MeasureDimension(_img, rt, OverlayImage, ns_sv_contour_match::xmlSnippet);
+    return 1;
+}
+
+
+#------------------------ Sample 2. Individual fn caller -----------------
+
+#include "sv_contour_match.h"
+int templatefn_caller(Mat _img, Rect rt, Mat& OverlayImage, string img_name){
+
+    ns_sv_contour_match::sv_contour_match_args info1;
+    ns_sv_contour_match::templatefn(_img, rt, info1, OverlayImage);
+
+    cvtColor(_img, _img, COLOR_GRAY2BGR);
+    hconcat(_img, OverlayImage, OverlayImage);
+
+    return 1;
+
+}
+
+
+
+*/
+
+
+
+
+

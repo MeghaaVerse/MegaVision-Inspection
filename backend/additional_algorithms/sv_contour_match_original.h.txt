@@ -1,0 +1,193 @@
+#ifndef SV_CONTOUR_MATCH_H
+#define SV_CONTOUR_MATCH_H
+
+#include "programs_structures.h"
+
+namespace ns_sv_contour_match{
+
+
+// ----Step 1 : declare your structures here
+struct sv_contour_match_args
+{
+    // --- Tunable from UI ---
+    double similarityThreshold = 85.0;   // %; if Sim < thr → NG
+
+    int    sense           = 1;  // 0 = Low (strong edges only)
+                                 // 1 = Standard
+                                 // 2 = High (weak edges also)
+
+    int    contourMethod   = 0;  // 0 = Default
+                                 // 1 = Edge (stricter, strong edges)
+                                 // 2 = Auto-edge (auto thresholds)
+
+    int    morphMode       = 0;  // 0 = None
+                                 // 1 = Open  (remove noise)
+                                 // 2 = Close (connect gaps)
+    int contourRank = 1;   // 1=largest, 2=2nd largest, 3=3rd largest
+
+
+    bool   useHistEq       = 0;  // histogram equalization on gray
+
+    int    kernelSize      = 3;  // morph kernel size (odd)
+
+    // --- Internal / outputs ---
+    std::vector<cv::Point> templateContour;  // learned in calib
+    bool   templateValid   = false;
+
+    double lastSimilarity  = 0.0;   // last run result %
+    // NEW: pose of the MASTER contour (in ROI coordinates)
+    cv::Point2f tmplCentroid;   // center of mass
+    double      tmplAngleRad = 0.0;  // main axis angle (radians)
+    double      tmplAxisLen  = 1.0;  // approx. major-axis length (for scale)
+
+
+    // ============================
+     // 🔹 NEW — Thresholding Control
+     // ============================
+     int  manualThresh = -1;      // -1 = AUTO mode (default)
+     bool manualLocked = false; // true once user touched slider
+
+     int bandMin  = 0;    // lower bound
+     int bandMax  = 255;  // upper bound
+     bool useBand = false;
+
+
+};
+
+
+
+// ----Step 2 : declare your fns and caller headers;  callers are the functions called when dimtype string matches
+double sv_contour_match_calib(cv::Mat _img, cv::Rect rt,
+                              sv_contour_match_args& info,
+                              cv::Mat& OverlayImage);
+
+double sv_contour_match_infer(cv::Mat _img, cv::Rect rt,
+                              sv_contour_match_args& info,
+                              cv::Mat& OverlayImage);
+
+
+
+double sv_contour_match_caller(cv::Mat _img, cv::Rect rt,
+                               common_variables1_args& camera_info1,
+                               cv::Mat& OverlayImage,
+                               features* ftri, bool& decision,
+                               bool is_calib, int frame_idx);
+
+
+
+extern string xmlSnippet;
+
+}
+
+
+class sv_contour_match {
+public:
+    sv_contour_match(){
+
+        // ----Step 3 : set dimtype for the callers appropriately
+         sv_func_map.insert(make_pair("contour_test", &ns_sv_contour_match::sv_contour_match_caller));
+
+
+        // ----Step 4 : store the xml snippets below
+        ns_sv_contour_match::xmlSnippet = R"(
+
+<Cam>
+
+
+<feature
+    name="contour_test"
+    Type="contour_test"
+    index="1"
+    Active="1"
+
+    widgetT1="0"
+    widgetT2="1"
+    widgetT3="6"
+    widgetT4="1"
+
+    Max="2"
+    Min="1"
+    unit="mm"
+
+    Label1="similarityThreshold"
+    Label2="sense"
+    Label3="contourMethod"
+    Label4="morphMode"
+    Label5="kernelSize"
+    Label6="useHistEq"
+    Label7="contourType"
+
+rLabel1="Threshold"
+rParamLL1="0"
+rParamHL1="255"
+rParamMin1="0"
+rParamMax1="255"
+
+
+cParam1="0"   cParamLL1="0" cParamHL1="100"
+
+
+dParam1="0"   dParamVals1="0,1,2"
+dParam2="0"   dParamVals2="0,1,2"
+dParam3="0"   dParamVals3="0,1,2"
+dParam4="0"   dParamVals4="1,3,7"
+dParam5="0"   dParamVals5="0,1"
+dParam6="0"   dParamVals6="1,2,3"
+
+
+    iParam1="58"
+    iParam2="43"
+    iParam3="58"
+    iParam4="7.9"
+    iParam5="7.9"
+    iParam6="7.9"
+
+    mParam1="0"
+    mParam2="1"
+    mParam3="7.9"
+    mParam4="7.9"
+    mParam5="7.9"
+    mParam6="7.9"
+
+
+    ROI_x="102"
+    ROI_y="93"
+    ROI_W="934"
+    ROI_H="842"
+    DeltaX="-555"
+    DeltaY="-330"
+    ExactShapeROI="0"
+
+
+
+/>
+
+</Cam>
+
+)";
+        sv_xml_map.insert(make_pair("sv_contour_match", ns_sv_contour_match::xmlSnippet));
+
+
+    }
+};
+static sv_contour_match sv_contour_match_dummy;
+
+struct sv_contour_match_archive_struct{
+
+    // ----Step 5 : declare the instances of strucutres you declared above, make sure to prepend namespace before using ::
+    ns_sv_contour_match::sv_contour_match_args sv_contour_match_info1;
+
+
+};
+extern sv_contour_match_archive_struct sv_contour_match_calib_archive_arr[NoOfCamera_for_subprogram];
+extern sv_contour_match_archive_struct sv_contour_match_infer_archive_arr[NoOfParts_for_subprogram];
+
+
+
+
+#endif // SV_CONTOUR_MATCH_H
+
+
+
+
+

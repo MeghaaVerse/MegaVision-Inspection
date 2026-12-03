@@ -1,0 +1,301 @@
+#ifndef SV_VIZBOT_COLOR_COUNT_H
+#define SV_VIZBOT_COLOR_COUNT_H
+
+#include "programs_structures.h"
+#include "sv_measurement_section.h"
+
+/*
+ * Colour count: how many separate things of one taught colour are in the area.
+ *
+ * ---- What the operator does ----------------------------------------------
+ *
+ * Two tools:
+ *
+ *   DETECTION AREA   one rectangle, over the region to be counted in
+ *   COLOUR SAMPLE    up to sixteen rectangles, each on a sample of one colour
+ *
+ * Teach it by drawing the detection area, then a sample rectangle on each
+ * colour that may need counting. Each sample is a COLOUR SAMPLE, not a
+ * position: it is read only while calibrating, to learn that colour's range.
+ *
+ * Then pick which colour to count in the Category setting. Every frame, the
+ * matching pixels inside the detection area are grouped into blobs, blobs
+ * smaller than the minimum area are dropped, and what survives is counted.
+ * The count passes when it falls between the minimum and maximum.
+ *
+ * ---- How a colour is learned ----------------------------------------------
+ *
+ * As a RANGE, not a centre. The sample's hue, saturation and value are each
+ * taken at the 5th and 95th percentile, so one reflection or one dark pixel at
+ * the edge cannot stretch the range to cover half the colour wheel. The
+ * sensitivity setting then widens that band by a fixed amount on every side:
+ * Low 5, Medium 10, High 15.
+ *
+ * Because the range is learned from the sample, draw the sample across the
+ * whole variation of the colour -- highlight, body and shaded edge -- not on
+ * one flat patch. A sample of one flat patch produces a narrow band, and the
+ * parts of the object that are lit or shaded differently then fall outside it
+ * and the blob breaks apart or vanishes.
+ *
+ * Note this learns a plain HSV box, so a red that wraps around the 0/179 seam
+ * is learned as a range spanning the whole hue circle. Sample a red that sits
+ * cleanly on one side of the seam, or expect the range to be uselessly wide.
+ *
+ * ---- Minimum area --------------------------------------------------------
+ *
+ * The difference between counting objects and counting speckle. Set it above
+ * the largest fleck of noise and well below the smallest real object. It is in
+ * pixels of the detection area, so it has to be retuned if the camera
+ * resolution or the working distance changes.
+ *
+ * ---- Following the part --------------------------------------------------
+ *
+ * This feature does not locate the part. With the Fixture panel off, the
+ * detection area stays exactly where it was drawn.
+ *
+ * Switch it on and the detection area is carried through the fixture's
+ * transform. The colour sample rectangles are not transformed: they are read
+ * once at calibration, not measured on every frame.
+ *
+ * ---- Output --------------------------------------------------------------
+ *
+ *   mParam[0], mParam[1]   the number counted, judged against Min/Max
+ *
+ * The count is drawn on the overlay too, and each counted blob is boxed.
+ *
+ * NOTE: the taught colour models live in the calibration archive, which is
+ * memory only. After a service restart this feature reports "colour count
+ * template not calibrated" until the operator opens it once in calibration
+ * again. That is how the donor built it -- the models are computed from pixels
+ * and are not saved with the program.
+ */
+
+namespace ns_sv_vizbot_color_count
+{
+
+/*
+ * How many colours can be taught. The donor allowed four; an inspection
+ * that sorts more than four colours needs more, and nothing in the
+ * algorithm depends on the number -- it sizes two small arrays, the shape
+ * slot's limit and the Category list. Sixteen costs about 770 KB across
+ * the 300 camera and 300 part archives and keeps the dropdown scannable.
+ */
+static const int MAX_COLOR_ROI_COUNT = 16;
+static const int MAX_TOTAL_ROI_COUNT = 17; // 1 detection + 16 template ROIs
+
+struct sv_vizbot_color_count_model
+{
+    std::string name = "";
+    cv::Rect template_roi;
+    cv::Vec3b hsv_lower = cv::Vec3b(0, 0, 0);
+    cv::Vec3b hsv_upper = cv::Vec3b(0, 0, 0);
+    bool valid = false;
+};
+
+struct sv_vizbot_color_count_args
+{
+    // USER PARAMETERS
+    int sensitivity = 1;      // 0=Low, 1=Medium, 2=High
+    int min_area = 500;       // minimum connected-component area
+    int category = 0;         // internal: 0=Color1 ... 3=Color4
+
+    // Quantity range is kept because otherwise the feature can count,
+    // but it has no meaningful count-based OK/NG decision.
+    int expected_count_min = 1;
+    int expected_count_max = 999;
+
+    int lt = 3;
+    bool display = true;
+
+    // The donor took these from one ordered ToolROIsIn list, where entry 0 was
+    // the detection area and 1..4 were the colour samples. This project has no
+    // such member, so they are two separate drawn-shape slots instead and the
+    // ordering convention is gone: slot 0 is the detection area, slot 1 holds
+    // the colour samples.
+    cv::Rect detection_roi;
+    cv::Rect template_rois[MAX_COLOR_ROI_COUNT];
+    int active_color_count = 0;
+
+    // Calibration models
+    sv_vizbot_color_count_model colors[MAX_COLOR_ROI_COUNT];
+    bool template_valid = false;
+
+    // Runtime output
+    int detected_count = 0;
+    bool pass = false;
+    std::string last_error = "";
+};
+
+double color_count_calib(
+        cv::Mat _img,
+        sv_vizbot_color_count_args& info1,
+        cv::Mat& OverlayImage);
+
+double color_count_infer(
+        cv::Mat _img,
+        sv_vizbot_color_count_args& info1,
+        cv::Mat& OverlayImage);
+
+double color_count_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx);
+
+extern std::string xmlSnippet;
+
+} // namespace ns_sv_vizbot_color_count
+
+
+class sv_vizbot_color_count
+{
+public:
+    sv_vizbot_color_count()
+    {
+        sv_func_map.insert(std::make_pair(
+            "vizbot_color_count",
+            &ns_sv_vizbot_color_count::color_count_caller));
+
+        // The detection area, the colour samples and every counted blob are
+        // drawn by this feature, and with a fixture enabled the area counted
+        // is not the one taught.
+        sv_draws_own_roi.insert("vizbot_color_count");
+
+        /*
+         * widgetT2 = 3 spin boxes at cParam[0..2] -- spin boxes rather than
+         * sliders because Min Area runs to 100000 and a slider over that range
+         * cannot be set precisely. widgetT3 = 2 dropdowns at dParam[0..1],
+         * whose labels continue the same numbering and so take Label4 and
+         * Label5. widgetT11 = 2 shape slots, both rectangles.
+         *
+         * Rewiring for this project:
+         *
+         * 1. Dropdowns store the selected TEXT here, so the donor's
+         *    dParamsN / dParamNamesN / dParamValsN triple collapses into one
+         *    dParamValsN and the caller maps the text back to the donor's
+         *    numbers. Choices and defaults unchanged.
+         *
+         * 2. The ROIs came from ToolROIsIn, one ordered list where entry 0
+         *    happened to be the detection area and the rest were colour
+         *    samples. That member does not exist here, so they are two shape
+         *    slots -- the same as sv_vizbot_color_recognition.
+         *
+         * interactionMode is not an attribute this project reads, so it is
+         * gone.
+         *
+         * A bare <feature> element, merged into the measurement section.
+         */
+        ns_sv_vizbot_color_count::xmlSnippet = R"XML(
+<feature
+    name="color_count"
+    Type="vizbot_color_count"
+    index="1"
+    Active="1"
+
+    widgetT1="0"
+    widgetT2="1"
+    widgetT3="2"
+    widgetT4="0"
+    widgetT5="0"
+    widgetT6="0"
+    widgetT7="0"
+    widgetT8="0"
+    widgetT9="0"
+    widgetT10="0"
+    widgetT11="2"
+    widgetT12="0"
+    widgetT13="0"
+
+    Panel1="Detection area and colours"
+    PanelSlot1="shapes"
+    PanelHelp1="TWO tools, doing different jobs.&#10;&#10;DETECTION AREA: one rectangle, over the region to count in. Only what is inside it is counted.&#10;&#10;COLOUR SAMPLE: up to sixteen rectangles, one on a sample of each colour that may need counting. These are colour SAMPLES, not positions - they are read only while calibrating, and they are not drawn in run mode.&#10;&#10;Draw each sample across the WHOLE variation of its colour - highlight, body and shaded edge - not on one flat patch. The range is learned from what the sample contains, so a flat patch produces a narrow range and the lit or shaded parts of a real object then fall outside it, breaking the blob apart or losing it entirely.&#10;&#10;Draw the samples in the order you want them numbered: the first is Color1, the second Color2, and so on."
+
+    Panel2="Counting"
+    PanelEnable2="free"
+    PanelHelp2="Which colour to count, and what counts as an object.&#10;&#10;Category picks which taught colour is being counted this run. Up to sixteen colours can be taught; a category only means anything once that many samples have been drawn.&#10;&#10;Minimum area is the difference between counting objects and counting speckle: matching blobs smaller than this are discarded. Set it above the largest fleck of noise and well below the smallest real object. It is in pixels, so it has to be retuned if the resolution or the working distance changes.&#10;&#10;Sensitivity widens the learned colour range on every side - Low 5, Medium 10, High 15. Raise it if one object breaks into several blobs; lower it if separate objects merge into one or the background starts matching."
+
+    Panel3="Judge"
+    PanelEnable3="free"
+    PanelHelp3="This feature reports the COUNT, so the acceptable range is the feature&apos;s own Minimum and Maximum at the top - not a separate pair of sliders. The count passes when it falls between them, inclusive.&#10;&#10;For &quot;there must be exactly three&quot;, set both to 3. For &quot;at least one&quot;, set Minimum to 1 and leave Maximum high. If Maximum is below Minimum it is raised to match, so the range can never be empty.&#10;&#10;The number beside the verdict is the same one the overlay draws."
+
+    Panel4="Fixture"
+    PanelEnable4="fixture"
+    PanelSlot4="fixture"
+    PanelHelp4="Follow the part when it moves.&#10;&#10;OFF: the detection area stays exactly where it was drawn. That is right when the part is held in the same place every time.&#10;&#10;ON: a fixture feature locates the part once per frame and the detection area is carried onto it.&#10;&#10;The colour sample rectangles are NOT carried. They are read once while calibrating, not measured every frame.&#10;&#10;The area is axis-aligned, so a turned part is followed by the upright box enclosing the turned one - a little larger than what you drew. Keep it clear of anything the same colour that should not be counted.&#10;&#10;If a fixture is enabled but fails to locate the part, the frame is skipped instead."
+
+    Label1="Minimum blob area (px)"
+    cParam1="500"
+    cParamLL1="1"
+    cParamHL1="100000"
+    Group1="Counting"
+
+    Label2="Sensitivity"
+    dParam1="Medium"
+    dParamVals1="Low,Medium,High"
+    Group2="Counting"
+
+    Label3="Colour to count"
+    dParam2="Color1"
+    dParamVals2="Color1,Color2,Color3,Color4,Color5,Color6,Color7,Color8,Color9,Color10,Color11,Color12,Color13,Color14,Color15,Color16"
+    Group3="Counting"
+
+    sKind1="1" sLabel1="DETECTION AREA - one rectangle to count inside"          sMax1="1" sPointMax1="0"
+    sKind2="1" sLabel2="COLOUR SAMPLE - a sample of each colour (up to 16)"      sMax2="16" sPointMax2="0"
+
+    Min="1"
+    Max="999"
+    unit="count"
+
+    iParam1="0"
+    iParam2="0"
+    iParam3="0"
+    iParam4="0"
+    iParam5="0"
+    iParam6="0"
+
+    mParam1="0"
+    mParam2="0"
+    mParam3="0"
+    mParam4="0"
+    mParam5="0"
+    mParam6="0"
+
+    MomentBasedModification="0"
+    ExactShapeROI="0"
+
+    UseFixture="0"
+    FixtureRef=""
+
+    ROI_x="0"
+    ROI_y="0"
+    ROI_W="1000"
+    ROI_H="1000"
+    DeltaX="0"
+    DeltaY="0"
+/>
+)XML";
+
+        sv_measurement_section::add(
+            ns_sv_vizbot_color_count::xmlSnippet);
+    }
+};
+
+static sv_vizbot_color_count sv_vizbot_color_count_dummy;
+
+struct sv_vizbot_color_count_archive_struct
+{
+    ns_sv_vizbot_color_count::sv_vizbot_color_count_args
+        sv_vizbot_color_count_info1;
+};
+
+extern sv_vizbot_color_count_archive_struct
+    sv_vizbot_color_count_calib_archive_arr[NoOfCamera_for_subprogram];
+
+extern sv_vizbot_color_count_archive_struct
+    sv_vizbot_color_count_infer_archive_arr[NoOfParts_for_subprogram];
+
+#endif // SV_VIZBOT_COLOR_COUNT_H

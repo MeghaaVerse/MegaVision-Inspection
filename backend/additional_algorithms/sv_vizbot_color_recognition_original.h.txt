@@ -1,0 +1,418 @@
+#ifndef SV_VIZBOT_COLOR_RECOGNITION_H
+#define SV_VIZBOT_COLOR_RECOGNITION_H
+
+#include "programs_structures.h"
+#include "sv_measurement_section.h"
+
+/*
+ * Colour recognition: which of several taught colours is the one on the part.
+ *
+ * ---- What the operator does ----------------------------------------------
+ *
+ * Two tools, and they do different jobs:
+ *
+ *   DETECTION AREA   one rectangle, over the place the colour appears
+ *   LABEL COLOUR     up to four rectangles, each on a sample of one colour
+ *
+ * Teach it by drawing the detection area, then one label rectangle on each
+ * colour the part is allowed to be -- red on a red part, blue on a blue one,
+ * and so on. Each label rectangle is a COLOUR SAMPLE, not a position: it is
+ * only ever read during calibration, to learn what that colour looks like.
+ *
+ * Every frame after that, only the detection area is looked at. Each taught
+ * colour is scored by how much of that area matches it, and the highest score
+ * wins.
+ *
+ * ---- How a colour is learned ----------------------------------------------
+ *
+ * Not as one RGB value. The sample is converted to HSV and its hue is averaged
+ * as an ANGLE, so a red sitting either side of the 0/180 wrap averages to red
+ * rather than to cyan. Saturation and value are taken as medians, and the
+ * spread of all three is measured at the 90th percentile, so the model carries
+ * how much the colour naturally varies as well as what it is.
+ *
+ * Grey, white and very dark pixels are ignored throughout -- they have no
+ * meaningful hue, and including them would drag every model toward the same
+ * washed-out centre.
+ *
+ * Sensitivity widens or narrows those learned spreads. Hue stays tightly
+ * capped whatever it is set to, because green and yellow sit close together on
+ * the hue scale and a loose hue tolerance makes them the same colour.
+ *
+ * ---- The two judge types ---------------------------------------------------
+ *
+ * ANY LABEL passes when the best-matching colour clears the minimum score --
+ * "the part is one of the colours I taught". Use it to catch an untaught or
+ * faded colour.
+ *
+ * CATEGORY JUDGE passes only when the winner is the specific label chosen, and
+ * it clears the score -- "this part must be the blue one". Use it when the
+ * right colour depends on which part is being run.
+ *
+ * ---- Following the part --------------------------------------------------
+ *
+ * This feature does not locate the part. With the Fixture panel off, the
+ * detection area stays exactly where it was drawn.
+ *
+ * Switch it on and the detection area is carried through the fixture's
+ * transform, so a painted face picked on a flange stays on it when the part
+ * arrives moved or turned. The label rectangles are not transformed: they are
+ * colour samples read once at calibration, not measured positions.
+ *
+ * ---- Output --------------------------------------------------------------
+ *
+ *   mParam[0], mParam[1]   +1 pass / -1 fail
+ *
+ * The winning label and its score are drawn on the overlay, and the matching
+ * pixels are tinted green inside the detection area.
+ *
+ * NOTE: the taught colour models live in the calibration archive, which is
+ * memory only. After a service restart this feature reports "colour template
+ * not calibrated" until the operator opens it once in calibration again. That
+ * is how the donor built it -- the models are computed from pixels and are not
+ * saved with the program.
+ */
+
+namespace ns_sv_vizbot_color_recognition
+{
+
+static const int MAX_LABEL_ROI_COUNT = 4;
+static const int MAX_TOTAL_ROI_COUNT = 5; // 1 detection + 4 labels
+
+
+struct sv_vizbot_color_label_model
+{
+    std::string name = "";
+
+    cv::Rect template_roi;
+
+    // OpenCV HSV:
+    // H = 0..179
+    // S = 0..255
+    // V = 0..255
+    cv::Vec3f hsv_center =
+        cv::Vec3f(
+            0.0f,
+            0.0f,
+            0.0f);
+
+    cv::Vec3f hsv_spread =
+        cv::Vec3f(
+            0.0f,
+            0.0f,
+            0.0f);
+
+    bool valid = false;
+};
+
+
+struct sv_vizbot_color_recognition_args
+{
+    //--------------------------------------------------------
+    // USER PARAMETERS
+    //--------------------------------------------------------
+
+    // 0 = Low
+    // 1 = Medium
+    // 2 = High
+    int sensitivity = 2;
+
+    // 0 = Any calibrated label
+    // 1 = Selected category only
+    int judgeType = 0;
+
+    // Minimum matched color percentage.
+    int min_score = 50;
+
+    // Internal category:
+    // 0 = Label1
+    // 1 = Label2
+    // 2 = Label3
+    // 3 = Label4
+    int category = 0;
+
+    int lt = 3;
+    bool display = true;
+
+
+    //--------------------------------------------------------
+    // ROI DATA
+    //--------------------------------------------------------
+
+    // The donor took these from one ordered ToolROIsIn list, where entry 0 was
+    // the detection area and 1..4 were the label samples. This project has no
+    // such member, so they are two separate drawn-shape slots instead and the
+    // ordering convention is gone: slot 0 is the detection area, slot 1 holds
+    // the label samples.
+
+    cv::Rect detection_roi;
+
+    cv::Rect template_rois[
+        MAX_LABEL_ROI_COUNT];
+
+    int active_label_count = 0;
+
+
+    //--------------------------------------------------------
+    // CALIBRATION OUTPUT
+    //--------------------------------------------------------
+
+    sv_vizbot_color_label_model labels[
+        MAX_LABEL_ROI_COUNT];
+
+    bool template_valid = false;
+
+
+    //--------------------------------------------------------
+    // RUNTIME OUTPUT
+    //--------------------------------------------------------
+
+    double label_scores[
+        MAX_LABEL_ROI_COUNT] =
+    {
+        0.0,
+        0.0,
+        0.0,
+        0.0
+    };
+
+    int best_label_index = -1;
+    double best_score = 0.0;
+
+    bool pass = false;
+
+    std::string last_error = "";
+
+
+    //--------------------------------------------------------
+    // DISPLAY
+    //--------------------------------------------------------
+
+    cv::Point text_start_pt =
+        cv::Point(
+            25,
+            50);
+
+    int text_line_spacing_y = -1;
+    double fontScale = -1;
+    int fontthickness = -1;
+};
+
+
+//------------------------------------------------------------
+// Calibration
+//------------------------------------------------------------
+
+double color_recognition_calib(
+        cv::Mat _img,
+        sv_vizbot_color_recognition_args& info1,
+        cv::Mat& OverlayImage);
+
+
+//------------------------------------------------------------
+// Inference
+//------------------------------------------------------------
+
+double color_recognition_infer(
+        cv::Mat _img,
+        sv_vizbot_color_recognition_args& info1,
+        cv::Mat& OverlayImage);
+
+
+//------------------------------------------------------------
+// Caller
+//------------------------------------------------------------
+
+double color_recognition_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx);
+
+
+extern std::string xmlSnippet;
+
+} // namespace ns_sv_vizbot_color_recognition
+
+
+class sv_vizbot_color_recognition
+{
+public:
+
+    sv_vizbot_color_recognition()
+    {
+        sv_func_map.insert(
+            std::make_pair(
+                "vizbot_color_recognition",
+                &ns_sv_vizbot_color_recognition::
+                    color_recognition_caller));
+
+
+        // The detection area and the label samples are drawn by this feature,
+        // and with a fixture enabled the area measured is not the one taught.
+        sv_draws_own_roi.insert("vizbot_color_recognition");
+
+
+        /*
+         * widgetT1 = 2 sliders at cParam[0..1]. widgetT3 = 3 dropdowns at
+         * dParam[0..2], whose labels continue the same numbering and so take
+         * Label3..Label5. widgetT11 = 2 shape slots, both rectangles: one
+         * detection area, up to four label samples.
+         *
+         * Rewiring for this project:
+         *
+         * 1. Dropdowns store the selected TEXT here, so the donor's
+         *    dParamsN / dParamNamesN / dParamValsN triple collapses into one
+         *    dParamValsN and the caller maps the text back to the donor's
+         *    numbers. Choices and defaults unchanged.
+         *
+         * 2. The ROIs came from ToolROIsIn, one ordered list where entry 0
+         *    happened to be the detection area and the rest were labels. That
+         *    member does not exist here, and an ordering convention the
+         *    operator has to remember is worse than two named tools, so they
+         *    are two shape slots.
+         *
+         * interactionMode is not an attribute this project reads, so it is
+         * gone.
+         *
+         * A bare <feature> element, merged into the measurement section.
+         */
+        ns_sv_vizbot_color_recognition::xmlSnippet = R"XML(
+<feature
+    name="color_recognition"
+    Type="vizbot_color_recognition"
+    index="1"
+    Active="1"
+
+    widgetT1="2"
+    widgetT2="0"
+    widgetT3="3"
+    widgetT4="0"
+    widgetT5="0"
+    widgetT6="0"
+    widgetT7="0"
+    widgetT8="0"
+    widgetT9="0"
+    widgetT10="0"
+    widgetT11="2"
+    widgetT12="0"
+    widgetT13="0"
+
+    Panel1="Detection area and colours"
+    PanelSlot1="shapes"
+    PanelHelp1="TWO tools, doing different jobs.&#10;&#10;DETECTION AREA: one rectangle, over the place the colour appears. This is the only area looked at once the feature is running.&#10;&#10;LABEL COLOUR: up to four rectangles, one on a sample of each colour the part is allowed to be. These are colour SAMPLES, not positions - they are read only while calibrating, to learn what each colour looks like, and they are not drawn in run mode.&#10;&#10;Put each label rectangle on a clean patch of its colour, away from edges, highlights and shadows. Grey, white and very dark pixels are ignored, so a sample that is mostly glare teaches almost nothing and will be rejected as having too few colour pixels.&#10;&#10;Teach the detection area first, then the labels in the order you want them numbered: the first is Label1, the second Label2, and so on."
+
+    Panel2="Recognition"
+    PanelEnable2="free"
+    PanelHelp2="Sensitivity widens or narrows the colour spreads learned from each sample. Low is strict, High is tolerant. Raise it if a good part scores too low under changing light; lower it if two taught colours start matching each other.&#10;&#10;Hue stays tightly capped whatever this is set to, because green and yellow sit close together on the hue scale and a loose hue tolerance would make them the same colour. Sensitivity mostly moves the saturation and brightness tolerances.&#10;&#10;Minimum score is how much of the detection area must match the winning colour, as a percentage. Set it from real parts: if the coloured feature fills a third of the area, a threshold above 33 can never pass."
+
+    Panel3="Judge"
+    PanelEnable3="free"
+    PanelHelp3="ANY LABEL passes when the best-matching taught colour clears the minimum score - &quot;the part is one of the colours I taught&quot;. Use it to catch an untaught or faded colour.&#10;&#10;CATEGORY JUDGE passes only when the winner is the specific label chosen AND it clears the score - &quot;this part must be the blue one&quot;. Use it when the correct colour depends on which part is running.&#10;&#10;The category is a label number, so it only means anything once that many labels have been taught."
+
+    Panel4="Overlay"
+    PanelEnable4="free"
+    PanelHelp4="How thick the rectangles are drawn. Nothing measured changes with it."
+
+    Panel5="Fixture"
+    PanelEnable5="fixture"
+    PanelSlot5="fixture"
+    PanelHelp5="Follow the part when it moves.&#10;&#10;OFF: the detection area stays exactly where it was drawn. That is right when the part is held in the same place every time.&#10;&#10;ON: a fixture feature locates the part once per frame and the detection area is carried onto it, so a painted face picked on a flange stays on it when the part arrives moved or turned.&#10;&#10;The label rectangles are NOT carried. They are colour samples read once while calibrating, not positions measured on every frame.&#10;&#10;The area is axis-aligned, so a turned part is followed by the upright box enclosing the turned one - a little larger than what you drew. Keep it inside the coloured face so the extra margin cannot reach the background.&#10;&#10;If a fixture is enabled but fails to locate the part, the frame is skipped instead."
+
+    Label1="Minimum score (%)"
+    cParam1="50"
+    cParamLL1="0"
+    cParamHL1="100"
+    Group1="Recognition"
+
+    Label2="Overlay line thickness"
+    cParam2="3"
+    cParamLL2="1"
+    cParamHL2="10"
+    Group2="Overlay"
+
+    Label3="Sensitivity"
+    dParam1="High"
+    dParamVals1="Low,Medium,High"
+    Group3="Recognition"
+
+    Label4="Judge type"
+    dParam2="Any Label"
+    dParamVals2="Any Label,Category Judge"
+    Group4="Judge"
+
+    Label5="Category (for Category Judge)"
+    dParam3="Label1"
+    dParamVals3="Label1,Label2,Label3,Label4"
+    Group5="Judge"
+
+    sKind1="1" sLabel1="DETECTION AREA - one rectangle where the colour appears"     sMax1="1" sPointMax1="0"
+    sKind2="1" sLabel2="LABEL COLOUR - a sample of each allowed colour (up to 4)"    sMax2="4" sPointMax2="0"
+
+    Min="-1"
+    Max="1"
+    unit="bool"
+
+    iParam1="0"
+    iParam2="0"
+    iParam3="0"
+    iParam4="0"
+    iParam5="0"
+    iParam6="0"
+
+    mParam1="0"
+    mParam2="0"
+    mParam3="0"
+    mParam4="0"
+    mParam5="0"
+    mParam6="0"
+
+    MomentBasedModification="0"
+    ExactShapeROI="0"
+
+    UseFixture="0"
+    FixtureRef=""
+
+    ROI_x="0"
+    ROI_y="0"
+    ROI_W="1000"
+    ROI_H="1000"
+    DeltaX="0"
+    DeltaY="0"
+/>
+)XML";
+
+
+        sv_measurement_section::add(
+            ns_sv_vizbot_color_recognition::xmlSnippet);
+    }
+};
+
+
+static sv_vizbot_color_recognition
+    sv_vizbot_color_recognition_dummy;
+
+
+struct sv_vizbot_color_recognition_archive_struct
+{
+    ns_sv_vizbot_color_recognition::
+        sv_vizbot_color_recognition_args
+            sv_vizbot_color_recognition_info1;
+};
+
+
+extern sv_vizbot_color_recognition_archive_struct
+    sv_vizbot_color_recognition_calib_archive_arr[
+        NoOfCamera_for_subprogram];
+
+
+extern sv_vizbot_color_recognition_archive_struct
+    sv_vizbot_color_recognition_infer_archive_arr[
+        NoOfParts_for_subprogram];
+
+
+#endif // SV_VIZBOT_COLOR_RECOGNITION_H

@@ -1,0 +1,414 @@
+#ifndef SV_VIZBOT_COLOR_MEASUREMENT_H
+#define SV_VIZBOT_COLOR_MEASUREMENT_H
+
+#include "programs_structures.h"
+#include "sv_measurement_section.h"
+
+/*
+ * Colour measurement: one colour statistic of a detection area, judged against
+ * a range.
+ *
+ * ---- What the operator does ----------------------------------------------
+ *
+ * Click the DETECTION AREA tool once and drag one rectangle over the surface
+ * to be judged. Then choose what to measure of it: a colour space (RGB, HSV or
+ * HSI), which of its three channels, and which statistic of that channel --
+ * mean, standard deviation, minimum or maximum. That one number is compared
+ * against the accepted range and the frame passes or fails.
+ *
+ * Mean is the colour of the surface. Standard deviation is how UNEVEN it is,
+ * which is what catches a patchy or streaky finish that has the right average.
+ * Minimum and maximum are the extremes, for catching a single dark or bright
+ * spot the mean would hide.
+ *
+ * ---- What the numbers mean ------------------------------------------------
+ *
+ * The accepted range is read on the scale of whichever channel is selected,
+ * and those scales differ:
+ *
+ *   RGB   R, G, B      0 - 255
+ *   HSV   H            0 - 179   (OpenCV halves the degrees to fit a byte)
+ *         S, V         0 - 255
+ *   HSI   H            0 - 360   (degrees)
+ *         S, I         0 - 1
+ *
+ * So a range set for HSV Hue means something different after switching to HSI,
+ * and HSI S and I live inside the first single unit of the slider. Set the
+ * range after choosing the space and channel, not before.
+ *
+ * ---- Following the part --------------------------------------------------
+ *
+ * This feature does not locate the part. With the Fixture panel off, the
+ * detection area stays exactly where it was drawn, whatever the part does.
+ *
+ * Switch it on and the area is carried through the fixture's transform before
+ * anything is measured, so a face picked on a flange stays on it when the part
+ * comes round moved or turned. If the fixture is enabled and fails to locate
+ * the part, the frame is skipped rather than measured off the part.
+ *
+ * ---- Output --------------------------------------------------------------
+ *
+ *   mParam[0], mParam[1]   +1 pass / -1 fail
+ *
+ * The measured statistic itself, and the mean/SD/min/max of all three
+ * channels, are drawn on the overlay.
+ */
+
+namespace ns_sv_vizbot_color_measurement
+{
+
+
+struct sv_vizbot_color_measurement_args
+{
+    //--------------------------------------------------------
+    // USER PARAMETERS
+    //--------------------------------------------------------
+
+    // Color Space:
+    // 0 = RGB
+    // 1 = HSV
+    // 2 = HSI
+    int color_space = 1;
+
+
+    // Statistic:
+    // 0 = Mean
+    // 1 = Standard Deviation
+    // 2 = Minimum
+    // 3 = Maximum
+    int statistic = 0;
+
+
+    // Channel:
+    //
+    // RGB:
+    // 0 = R
+    // 1 = G
+    // 2 = B
+    //
+    // HSV:
+    // 0 = H
+    // 1 = S
+    // 2 = V
+    //
+    // HSI:
+    // 0 = H
+    // 1 = S
+    // 2 = I
+    int channel = 0;
+
+
+    // Judge Type:
+    // 0 = Inside Range
+    // 1 = Outside Range
+    int judge_type = 0;
+
+
+    //--------------------------------------------------------
+    // RANGE
+    //--------------------------------------------------------
+
+    double min_value = 0.0;
+
+    double max_value = 255.0;
+
+
+    //--------------------------------------------------------
+    // DISPLAY
+    //--------------------------------------------------------
+
+    int lt = 3;
+
+    bool display = true;
+
+
+    //--------------------------------------------------------
+    // ROI
+    //--------------------------------------------------------
+
+    // The detection rectangle, in frame coordinates. The donor filled this
+    // from ToolROIsIn[0]; this project has no such member, so it comes from
+    // the feature's drawn shape slot instead.
+    cv::Rect detection_roi;
+
+
+    //--------------------------------------------------------
+    // RUNTIME OUTPUT
+    //--------------------------------------------------------
+
+    double measured_value = 0.0;
+
+
+    double channel_mean[3] =
+    {
+        0.0,
+        0.0,
+        0.0
+    };
+
+
+    double channel_sd[3] =
+    {
+        0.0,
+        0.0,
+        0.0
+    };
+
+
+    double channel_min[3] =
+    {
+        0.0,
+        0.0,
+        0.0
+    };
+
+
+    double channel_max[3] =
+    {
+        0.0,
+        0.0,
+        0.0
+    };
+
+
+    bool pass = false;
+
+
+    std::string last_error = "";
+};
+
+
+
+//------------------------------------------------------------
+// Main measurement
+//------------------------------------------------------------
+
+double color_measurement(
+        cv::Mat _img,
+        cv::Rect rt,
+        sv_vizbot_color_measurement_args& info1,
+        cv::Mat& OverlayImage);
+
+
+
+//------------------------------------------------------------
+// Caller
+//------------------------------------------------------------
+
+double color_measurement_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx);
+
+
+extern std::string xmlSnippet;
+
+
+} // namespace ns_sv_vizbot_color_measurement
+
+
+
+//============================================================
+// FEATURE REGISTRATION
+//============================================================
+
+class sv_vizbot_color_measurement
+{
+public:
+
+    sv_vizbot_color_measurement()
+    {
+        sv_func_map.insert(
+            std::make_pair(
+                "vizbot_color_measurement",
+                &ns_sv_vizbot_color_measurement::
+                    color_measurement_caller));
+
+
+        // The detection rectangle is drawn by this feature, and with a fixture
+        // enabled it is not where the feature's own ROI box sits.
+        sv_draws_own_roi.insert("vizbot_color_measurement");
+
+
+        /*
+         * widgetT1 = 1 slider (line thickness) at cParam[0]. widgetT3 = 4
+         * dropdowns at dParam[0..3], whose labels continue the same numbering
+         * and so take Label2..Label5. widgetT4 = 1 range row, read as
+         * rParamMin[0][0] / rParamMax[0][0]. widgetT11 = 1 shape slot, a
+         * rectangle, which is the detection area.
+         *
+         * Three things had to move for this project:
+         *
+         * 1. The donor declared its dropdowns the standalone way -- dParamsN a
+         *    count, dParamNamesN the text, dParamValsN the numbers. Here a
+         *    dropdown STORES the selected text, so those collapse into one
+         *    dParamValsN and the caller maps the text back to the donor's
+         *    numbers. The choices and defaults are unchanged.
+         *
+         * 2. "Min Value" and "Max Value" were two separate sliders. They are
+         *    one two-handle range control now, which is how the reference
+         *    software presents a colour range and what widgetT4 exists for.
+         *    The same two numbers reach the same two fields; only the control
+         *    changed.
+         *
+         * 3. The detection area came from ToolROIsIn[0], which does not exist
+         *    in this project. It is a drawn rectangle slot instead, the same
+         *    way sv_vizbot_spot_existance solved it.
+         *
+         * interactionMode is not an attribute this project reads, so it is
+         * gone.
+         *
+         * A bare <feature> element, merged into the measurement section.
+         */
+        ns_sv_vizbot_color_measurement::xmlSnippet = R"XML(
+<feature
+    name="color_measurement"
+    Type="vizbot_color_measurement"
+    index="1"
+    Active="1"
+
+    widgetT1="1"
+    widgetT2="0"
+    widgetT3="4"
+    widgetT4="1"
+    widgetT5="0"
+    widgetT6="0"
+    widgetT7="0"
+    widgetT8="0"
+    widgetT9="0"
+    widgetT10="0"
+    widgetT11="1"
+    widgetT12="0"
+    widgetT13="0"
+
+    Panel1="Detection area"
+    PanelSlot1="shapes"
+    PanelHelp1="Click the DETECTION AREA tool once and drag one rectangle over the surface to be judged. Everything inside it is measured; everything outside is ignored.&#10;&#10;Only ONE rectangle is used. If several are drawn, the first is taken.&#10;&#10;Keep it well inside the surface rather than on its edge - a rectangle that catches the background mixes the background&apos;s colour into every statistic."
+
+    Panel2="Recognition"
+    PanelEnable2="free"
+    PanelHelp2="What to measure, and the range it must fall in.&#10;&#10;Colour space: RGB is the raw sensor channels. HSV separates the hue from how strong and how bright it is, which is what makes it hold up when the lamp changes. HSI is the same idea with a different intensity definition.&#10;&#10;Statistic: Mean is the colour of the surface. Standard deviation is how UNEVEN it is - that is what catches a patchy or streaky finish whose average is perfectly correct. Minimum and maximum are the extremes, for a single dark or bright spot the mean would hide.&#10;&#10;The range is read on the SELECTED channel&apos;s own scale, and the scales differ: RGB 0-255; HSV Hue 0-179 (OpenCV halves the degrees to fit a byte) with S and V 0-255; HSI Hue 0-360 degrees with S and I 0-1. Set the range AFTER choosing the space and channel - a range set for one means something else after switching.&#10;&#10;Note: HSI Saturation and Intensity run 0 to 1, so on this 0-360 slider they sit inside the first single unit."
+
+    Panel3="Judge"
+    PanelEnable3="free"
+    PanelHelp3="Inside Range passes when the measured statistic falls within the range. Outside Range passes when it falls beyond it - use that to reject one specific colour rather than to require one.&#10;&#10;If the range is entered back to front it is swapped before judging, so a reversed range never silently passes everything."
+
+    Panel4="Overlay"
+    PanelEnable4="free"
+    PanelHelp4="How thick the detection rectangle is drawn. Nothing measured changes with it."
+
+    Panel5="Fixture"
+    PanelEnable5="fixture"
+    PanelSlot5="fixture"
+    PanelHelp5="Follow the part when it moves.&#10;&#10;OFF: the detection area stays exactly where it was drawn. That is right when the part is held in the same place every time.&#10;&#10;ON: a fixture feature locates the part once per frame and the area is carried onto it, so a face picked on a flange stays on it when the part arrives moved or turned.&#10;&#10;The area is axis-aligned, so a turned part is followed by the upright box enclosing the turned one - a little larger than what you drew. Keep it well inside the surface so the extra margin cannot reach the background.&#10;&#10;This feature does no part-finding of its own, so a part that moves with no fixture enabled is simply measured in the wrong place. If a fixture is enabled but fails to locate the part, the frame is skipped instead."
+
+    Label1="Overlay line thickness"
+    cParam1="3"
+    cParamLL1="1"
+    cParamHL1="10"
+    Group1="Overlay"
+
+    Label2="Colour space"
+    dParam1="HSV"
+    dParamVals1="RGB,HSV,HSI"
+    Group2="Recognition"
+
+    Label3="Statistic"
+    dParam2="Mean"
+    dParamVals2="Mean,Standard Deviation,Minimum,Maximum"
+    Group3="Recognition"
+
+    Label4="Channel"
+    dParam3="Channel1"
+    dParamVals3="Channel1,Channel2,Channel3"
+    Group4="Recognition"
+
+    Label5="Judge type"
+    dParam4="Inside Range"
+    dParamVals4="Inside Range,Outside Range"
+    Group5="Judge"
+
+    rLabel1="Accepted value range"
+    rParamLL1="0"
+    rParamHL1="360"
+    rParamMin1="0"
+    rParamMax1="255"
+
+    sKind1="1" sLabel1="DETECTION AREA - drag one rectangle over the surface" sMax1="1" sPointMax1="0"
+
+    Min="-1"
+    Max="1"
+    unit="bool"
+
+    iParam1="0"
+    iParam2="0"
+    iParam3="0"
+    iParam4="0"
+    iParam5="0"
+    iParam6="0"
+
+    mParam1="0"
+    mParam2="0"
+    mParam3="0"
+    mParam4="0"
+    mParam5="0"
+    mParam6="0"
+
+    MomentBasedModification="0"
+    ExactShapeROI="0"
+
+    UseFixture="0"
+    FixtureRef=""
+
+    ROI_x="0"
+    ROI_y="0"
+    ROI_W="1000"
+    ROI_H="1000"
+    DeltaX="0"
+    DeltaY="0"
+/>
+)XML";
+
+
+        sv_measurement_section::add(
+            ns_sv_vizbot_color_measurement::xmlSnippet);
+    }
+};
+
+
+
+static sv_vizbot_color_measurement
+    sv_vizbot_color_measurement_dummy;
+
+
+
+//============================================================
+// ARCHIVE
+//============================================================
+
+struct sv_vizbot_color_measurement_archive_struct
+{
+    ns_sv_vizbot_color_measurement::
+        sv_vizbot_color_measurement_args
+            sv_vizbot_color_measurement_info1;
+};
+
+
+
+extern sv_vizbot_color_measurement_archive_struct
+    sv_vizbot_color_measurement_calib_archive_arr[
+        NoOfCamera_for_subprogram];
+
+
+
+extern sv_vizbot_color_measurement_archive_struct
+    sv_vizbot_color_measurement_infer_archive_arr[
+        NoOfParts_for_subprogram];
+
+
+#endif // SV_VIZBOT_COLOR_MEASUREMENT_H

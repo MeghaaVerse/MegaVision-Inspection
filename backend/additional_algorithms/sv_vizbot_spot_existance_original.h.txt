@@ -1,0 +1,218 @@
+#ifndef SV_VIZBOT_SPOT_EXISTANCE_H
+#define SV_VIZBOT_SPOT_EXISTANCE_H
+
+#include "programs_structures.h"
+
+namespace ns_sv_vizbot_spot_existance
+{
+
+static const int MAX_ROI_COUNT = 2; // Exactly 2 ROIs supported (ROI 1 and ROI 2)
+
+struct sv_vizbot_spot_existance_args
+{
+    // User parameters
+    int thresh_min = 10;
+    int thresh_max = 80;
+    bool reverseRange = true;
+
+    int minArea = 200;
+    int maxArea = 90000;
+
+    // true  = lower-than-threshold count is OK
+    // false = lower-than-threshold count is NG
+    bool existOK = true;
+
+    // Count threshold
+    int spot_count_max = 10;
+
+    int lt = 2;
+    bool display = true;
+
+    // ROI order:
+    // ToolROIsIn[0] = ROI 1
+    // ToolROIsIn[1] = ROI 2
+    cv::Rect roi1;
+    cv::Rect roi2;
+    int active_roi_count = 0;
+
+    // Calibration state
+    bool template_valid = false;
+
+    // Runtime output
+    int spot_count_roi1 = 0;
+    int spot_count_roi2 = 0;
+    int total_spot_count = 0;
+
+    bool spot_detected = false;
+    bool pass = false;
+
+    std::string last_error = "";
+};
+
+double spot_existance_calib(
+        cv::Mat _img,
+        sv_vizbot_spot_existance_args& info1,
+        cv::Mat& OverlayImage);
+
+double spot_existance_infer(
+        cv::Mat _img,
+        sv_vizbot_spot_existance_args& info1,
+        cv::Mat& OverlayImage);
+
+double spot_existance_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx);
+
+double sv_vizbot_spot_existance_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx);
+
+double templatefn_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx);
+
+extern std::string xmlSnippet;
+
+} // namespace ns_sv_vizbot_spot_existance
+
+
+class sv_vizbot_spot_existance
+{
+public:
+    sv_vizbot_spot_existance()
+    {
+        sv_func_map.insert(std::make_pair(
+            "vizbot_spot_existance",
+            &ns_sv_vizbot_spot_existance::spot_existance_caller));
+
+
+        ns_sv_vizbot_spot_existance::xmlSnippet = R"(
+
+<Cam>
+
+<feature
+    name="vizbot_spot_existance"
+    Type="vizbot_spot_existance"
+    index="1"
+    Active="1"
+
+    widgetT1="0"
+    widgetT2="5"
+    widgetT3="2"
+    widgetT4="0"
+
+    Label1="Thresh Min"
+    cParam1="10"
+    cParamLL1="0"
+    cParamHL1="255"
+
+    Label2="Thresh Max"
+    cParam2="80"
+    cParamLL2="0"
+    cParamHL2="255"
+
+    Label3="Min Area"
+    cParam3="200"
+    cParamLL3="0"
+    cParamHL3="900000"
+
+    Label4="Max Area"
+    cParam4="90000"
+    cParamLL4="0"
+    cParamHL4="900000"
+
+    Label5="Spot count"
+    cParam5="10"
+    cParamLL5="0"
+    cParamHL5="1000"
+
+    Label6="Reverse Range"
+    dParam1="1"
+    dParams1="2"
+    dParamNames1="No,Yes"
+    dParamVals1="0,1"
+
+    Label7="Exist OK"
+    dParam2="1"
+    dParams2="2"
+    dParamNames2="No,Yes"
+    dParamVals2="0,1"
+
+    Min="-1"
+    Max="1"
+    unit="bool"
+
+    ROI_x="0"
+    ROI_y="0"
+    ROI_W="1000"
+    ROI_H="1000"
+    DeltaX="0"
+    DeltaY="0"
+    ExactShapeROI="0"
+
+    interactionMode="4"
+
+    iParam1="0"
+    iParam2="0"
+    iParam3="0"
+    iParam4="0"
+    iParam5="0"
+    iParam6="0"
+
+    mParam1="0"
+    mParam2="0"
+    mParam3="0"
+    mParam4="0"
+    mParam5="0"
+    mParam6="0"
+/>
+
+</Cam>
+
+)";
+
+        sv_xml_map.insert(std::make_pair(
+            "vizbot_spot_existance",
+            ns_sv_vizbot_spot_existance::xmlSnippet));
+
+    }
+};
+
+static sv_vizbot_spot_existance sv_vizbot_spot_existance_dummy;
+
+struct sv_vizbot_spot_existance_archive_struct
+{
+    ns_sv_vizbot_spot_existance::sv_vizbot_spot_existance_args
+        sv_vizbot_spot_existance_info1;
+};
+
+extern sv_vizbot_spot_existance_archive_struct
+    sv_vizbot_spot_existance_calib_archive_arr[NoOfCamera_for_subprogram];
+
+extern sv_vizbot_spot_existance_archive_struct
+    sv_vizbot_spot_existance_infer_archive_arr[NoOfParts_for_subprogram];
+
+#endif // SV_VIZBOT_SPOT_EXISTANCE_H
+
+
+
+
+

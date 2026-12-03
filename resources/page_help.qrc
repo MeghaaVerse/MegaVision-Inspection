@@ -1,0 +1,23 @@
+<RCC>
+    <qresource prefix="/page_help">
+        <file alias="import_browse.png">page_help/import_browse.png</file>
+        <file alias="import_crop.png">page_help/import_crop.png</file>
+        <file alias="roi_tools.png">page_help/roi_tools.png</file>
+        <file alias="roi_fixture.png">page_help/roi_fixture.png</file>
+        <file alias="preprocessing_add.png">page_help/preprocessing_add.png</file>
+        <file alias="preprocessing_output.png">page_help/preprocessing_output.png</file>
+        <file alias="detection_add.png">page_help/detection_add.png</file>
+        <file alias="detection_multiple.png">page_help/detection_multiple.png</file>
+        <file alias="detection_relationship.png">page_help/detection_relationship.png</file>
+        <file alias="run_result.png">page_help/run_result.png</file>
+        <file alias="fixture_step1_import.png">page_help/fixture_step1_import.png</file>
+        <file alias="fixture_step2_box.png">page_help/fixture_step2_box.png</file>
+        <file alias="fixture_step3_card.png">page_help/fixture_step3_card.png</file>
+        <file alias="fixture_step3_large.png">page_help/fixture_step3_large.png</file>
+        <file alias="fixture_step4_settings.png">page_help/fixture_step4_settings.png</file>
+        <file alias="fixture_step5_teach.png">page_help/fixture_step5_teach.png</file>
+        <file alias="fixture_step6_folder.png">page_help/fixture_step6_folder.png</file>
+        <file alias="fixture_step7_align.png">page_help/fixture_step7_align.png</file>
+        <file alias="fixture_step8_run.png">page_help/fixture_step8_run.png</file>
+    </qresource>
+</RCC>

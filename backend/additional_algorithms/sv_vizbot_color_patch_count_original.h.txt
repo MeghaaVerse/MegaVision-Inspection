@@ -1,0 +1,443 @@
+#ifndef SV_VIZBOT_COLOR_PATCH_COUNT_H
+#define SV_VIZBOT_COLOR_PATCH_COUNT_H
+
+#include "programs_structures.h"
+#include "sv_measurement_section.h"
+
+#include <string>
+#include <vector>
+
+/*
+ * Colour patch count: find every configured colour inside the detection area
+ * and count the patches of each.
+ *
+ * This is the fuller tool. sv_vizbot_color_count is the simpler one that
+ * counts ONE taught colour; both are kept, because programs already use that
+ * one and its behaviour must not change under them.
+ *
+ * ---- What the operator does ----------------------------------------------
+ *
+ * Three drawing tools:
+ *
+ *   DETECTION AREA   one rectangle, the region searched
+ *   SHIELDED AREA    up to four polygons, cut OUT of that region
+ *   COLOUR SAMPLE    up to eight rectangles, one per colour to look for
+ *
+ * A colour can be defined either way round:
+ *
+ *   Draw a COLOUR SAMPLE on it, and its hue, saturation and brightness range
+ *   is learned from those pixels. This is the equivalent of picking the colour
+ *   off the image.
+ *
+ *   Or leave the sample undrawn and type the range into that colour's H,S,V
+ *   control. Nothing is learned and no calibration is needed.
+ *
+ * Give each colour a name so the results read as "Red 3" rather than
+ * "Colour 2: 3".
+ *
+ * ---- How a colour is matched ----------------------------------------------
+ *
+ * A plain HSV box, but the hue is allowed to WRAP: set the low hue above the
+ * high one (say 170 to 10) and the band runs through 0, which is the only way
+ * to describe red on the OpenCV hue scale. A learned sample handles this on
+ * its own, because the hue is averaged as an angle before the spread is taken.
+ *
+ * Colour select revert counts everything OUTSIDE the configured ranges
+ * instead, for "anything that is not one of these colours".
+ *
+ * ---- Turning pixels into patches -------------------------------------------
+ *
+ * Hole fill area   internal holes SMALLER than this are filled in, so a patch
+ *                  with a speck of glare in the middle stays one patch.
+ * Patch area       matching regions smaller than this are discarded as noise.
+ * Identify number  how many patches that colour is expected to have. 0 means
+ *                  do not check. A colour that misses its number fails the
+ *                  frame whatever the totals say.
+ *
+ * These are global by default. Turn off "Use global blob settings" and each
+ * colour uses its own three instead -- a large bright label and a small dark
+ * speck rarely want the same thresholds.
+ *
+ * ---- The two judges --------------------------------------------------------
+ *
+ * AMOUNT JUDGE     the TOTAL number of patches, across every colour, must sit
+ *                  between the feature's Minimum and Maximum.
+ * CATEGORY JUDGE   the colour with the most patches must be the one selected.
+ *
+ * Either way, any colour with an identify number set must also match it.
+ *
+ * ---- Following the part --------------------------------------------------
+ *
+ * With the Fixture panel off, the detection area and the shielded polygons
+ * stay where they were drawn. With it on, both are carried through the
+ * fixture's transform. The colour samples are not: they are read once to learn
+ * a range, and a range is not a position.
+ *
+ * ---- Output --------------------------------------------------------------
+ *
+ *   mParam[0], mParam[1]   total patches counted, judged against Min/Max
+ *
+ * Per-colour counts, and each patch's centroid, perimeter and rotated
+ * bounding box, are drawn on the overlay and summarised in the feature's
+ * result line. This project has no structured output bus, so they are
+ * reported there rather than published for another tool to subscribe to.
+ *
+ * NOTE: a colour defined by a SAMPLE is learned during calibration and the
+ * learned range lives in the calibration archive, which is memory only -- it
+ * needs one calibration pass after a restart. A colour defined by a TYPED
+ * range needs none.
+ */
+
+namespace ns_sv_vizbot_color_patch_count
+{
+
+static const int MAX_PATCH_COLORS  = 8;   // the document's maximum
+static const int MAX_SHIELD_AREAS  = 4;
+
+struct sv_color_patch_def
+{
+    std::string name = "";
+
+    // HSV box. hLow > hHigh means the band wraps through 0, which is how red
+    // is described on the 0..179 hue scale.
+    int hLow = 0,  hHigh = 179;
+    int sLow = 0,  sHigh = 255;
+    int vLow = 0,  vHigh = 255;
+
+    bool     from_sample = false;
+    cv::Rect sample_roi;
+
+    // Per-colour blob settings, used when "Use global" is off.
+    int holeFill    = 0;
+    int patchArea   = 200;
+    int identifyNum = 0;
+
+    bool valid = false;
+
+    // runtime
+    int count = 0;
+};
+
+struct sv_vizbot_color_patch_count_args
+{
+    sv_color_patch_def colors[MAX_PATCH_COLORS];
+    int  active_colors = 0;
+
+    bool use_global   = true;
+    int  g_holeFill   = 0;
+    int  g_patchArea  = 200;
+    int  g_identifyNum = 0;
+
+    bool revert = false;
+
+    // 0 = Amount Judge, 1 = Category Judge
+    int judge_basis = 0;
+    int category    = 0;
+
+    cv::Rect detection_roi;
+    std::vector<std::vector<cv::Point>> shields;
+
+    // runtime
+    int  total_count   = 0;
+    int  dominant      = -1;
+    bool pass          = false;
+    std::string last_error = "";
+
+    bool templates_learned = false;
+
+    int lt = 2;
+};
+
+double color_patch_count_calib(
+        cv::Mat _img,
+        sv_vizbot_color_patch_count_args& info1,
+        cv::Mat& OverlayImage);
+
+double color_patch_count_infer(
+        cv::Mat _img,
+        sv_vizbot_color_patch_count_args& info1,
+        cv::Mat& OverlayImage);
+
+double color_patch_count_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx);
+
+extern std::string xmlSnippet;
+
+} // namespace ns_sv_vizbot_color_patch_count
+
+
+class sv_vizbot_color_patch_count
+{
+public:
+    sv_vizbot_color_patch_count()
+    {
+        sv_func_map.insert(std::make_pair(
+            "vizbot_color_patch_count",
+            &ns_sv_vizbot_color_patch_count::color_patch_count_caller));
+
+        sv_draws_own_roi.insert("vizbot_color_patch_count");
+
+        ns_sv_vizbot_color_patch_count::xmlSnippet = R"XML(
+<feature
+  name="color_patch_count"
+  Type="vizbot_color_patch_count"
+  index="1"
+  Active="1"
+
+  widgetT1="0"
+  widgetT2="27"
+  widgetT3="2"
+  widgetT4="8"
+  widgetT5="0"
+  widgetT6="0"
+  widgetT7="0"
+  widgetT8="0"
+  widgetT9="0"
+  widgetT10="2"
+  widgetT11="3"
+  widgetT12="8"
+  widgetT13="0"
+
+  Panel1="Detection area"
+  PanelSlot1="shapes"
+  PanelHelp1="THREE tools.&#10;&#10;DETECTION AREA: one rectangle, the region searched. Everything outside it is ignored.&#10;&#10;SHIELDED AREA: up to four polygons, cut OUT of the detection area. Use them to exclude a printed logo, a reflection or a fixture clamp that would otherwise be counted.&#10;&#10;COLOUR SAMPLE: up to eight rectangles, one per colour you want found. Drawing one LEARNS that colour&apos;s range from the pixels under it, which is the equivalent of picking the colour off the image. Draw them in the order you want them numbered.&#10;&#10;A colour does not need a sample: leave it undrawn and type its range into the H,S,V control instead. Typed colours need no calibration at all."
+
+  Panel2="Colour names"
+  PanelEnable2="free"
+  PanelHelp2="A name per colour, so results read as &quot;Red: 3&quot; rather than &quot;Colour 2: 3&quot;. Names are for the overlay and the result line only - nothing is matched on them."
+
+  Panel3="Blob settings"
+  PanelEnable3="free"
+  PanelHelp3="How matching pixels become countable patches.&#10;&#10;Hole fill area: internal holes SMALLER than this are filled in, so a patch with a speck of glare in the middle stays one patch instead of becoming a ring. 0 disables it.&#10;&#10;Colour patch area: matching regions smaller than this are thrown away as noise. This is the main noise control - set it above the largest speck and well below the smallest real patch.&#10;&#10;Identify number: how many patches that colour is expected to have. 0 means do not check. A colour that misses its number fails the frame whatever the totals say.&#10;&#10;Colour select revert counts everything OUTSIDE the configured ranges instead of inside them - for &quot;anything that is not one of these colours&quot;.&#10;&#10;With &quot;use global&quot; on, all three apply to every colour. Turn it off to give each colour its own, in the panel below."
+
+  Panel4="Per-colour blob settings"
+  PanelEnable4="free"
+  PanelHelp4="Used only when &quot;Use global blob settings&quot; is OFF. Each colour then uses its own hole fill, patch area and identify number instead of the global three.&#10;&#10;Worth doing when the colours differ in scale - a large bright label and a small dark speck rarely want the same thresholds. Colours above the number you have configured are ignored, so leaving these at their defaults costs nothing."
+
+  Panel5="Judge"
+  PanelEnable5="free"
+  PanelHelp5="AMOUNT JUDGE: the TOTAL number of patches, across every colour, must sit between the feature&apos;s Minimum and Maximum at the top.&#10;&#10;CATEGORY JUDGE: the colour with the MOST patches must be the one selected here. Use it for &quot;this part must be predominantly the blue one&quot;.&#10;&#10;Either way, any colour with an identify number set must also match it exactly. That check runs in both modes."
+
+  Panel6="Fixture"
+  PanelEnable6="fixture"
+  PanelSlot6="fixture"
+  PanelHelp6="Follow the part when it moves.&#10;&#10;OFF: the detection area and the shielded polygons stay where they were drawn.&#10;&#10;ON: both are carried through the fixture&apos;s transform, so a region picked on a flange stays on it when the part arrives moved or turned.&#10;&#10;The colour samples are NOT carried. They are read once to learn a range, and a range is not a position.&#10;&#10;If a fixture is enabled but fails to locate the part, the frame is skipped instead."
+
+  Min="1"
+  Max="999"
+  unit="count"
+
+  Label1="Global hole fill area (px)"
+  cParam1="0"   cParamLL1="0"   cParamHL1="100000"
+  Group1="Blob settings"
+  Label2="Global colour patch area (px)"
+  cParam2="200"   cParamLL2="0"   cParamHL2="100000"
+  Group2="Blob settings"
+  Label3="Global identify number (0 = off)"
+  cParam3="0"   cParamLL3="0"   cParamHL3="1000"
+  Group3="Blob settings"
+  Label4="Colour 1 - hole fill area (px)"
+  cParam4="0"   cParamLL4="0"   cParamHL4="100000"
+  Group4="Per-colour blob settings"
+  Label5="Colour 1 - patch area (px)"
+  cParam5="200"   cParamLL5="0"   cParamHL5="100000"
+  Group5="Per-colour blob settings"
+  Label6="Colour 1 - identify number"
+  cParam6="0"   cParamLL6="0"   cParamHL6="1000"
+  Group6="Per-colour blob settings"
+  Label7="Colour 2 - hole fill area (px)"
+  cParam7="0"   cParamLL7="0"   cParamHL7="100000"
+  Group7="Per-colour blob settings"
+  Label8="Colour 2 - patch area (px)"
+  cParam8="200"   cParamLL8="0"   cParamHL8="100000"
+  Group8="Per-colour blob settings"
+  Label9="Colour 2 - identify number"
+  cParam9="0"   cParamLL9="0"   cParamHL9="1000"
+  Group9="Per-colour blob settings"
+  Label10="Colour 3 - hole fill area (px)"
+  cParam10="0"   cParamLL10="0"   cParamHL10="100000"
+  Group10="Per-colour blob settings"
+  Label11="Colour 3 - patch area (px)"
+  cParam11="200"   cParamLL11="0"   cParamHL11="100000"
+  Group11="Per-colour blob settings"
+  Label12="Colour 3 - identify number"
+  cParam12="0"   cParamLL12="0"   cParamHL12="1000"
+  Group12="Per-colour blob settings"
+  Label13="Colour 4 - hole fill area (px)"
+  cParam13="0"   cParamLL13="0"   cParamHL13="100000"
+  Group13="Per-colour blob settings"
+  Label14="Colour 4 - patch area (px)"
+  cParam14="200"   cParamLL14="0"   cParamHL14="100000"
+  Group14="Per-colour blob settings"
+  Label15="Colour 4 - identify number"
+  cParam15="0"   cParamLL15="0"   cParamHL15="1000"
+  Group15="Per-colour blob settings"
+  Label16="Colour 5 - hole fill area (px)"
+  cParam16="0"   cParamLL16="0"   cParamHL16="100000"
+  Group16="Per-colour blob settings"
+  Label17="Colour 5 - patch area (px)"
+  cParam17="200"   cParamLL17="0"   cParamHL17="100000"
+  Group17="Per-colour blob settings"
+  Label18="Colour 5 - identify number"
+  cParam18="0"   cParamLL18="0"   cParamHL18="1000"
+  Group18="Per-colour blob settings"
+  Label19="Colour 6 - hole fill area (px)"
+  cParam19="0"   cParamLL19="0"   cParamHL19="100000"
+  Group19="Per-colour blob settings"
+  Label20="Colour 6 - patch area (px)"
+  cParam20="200"   cParamLL20="0"   cParamHL20="100000"
+  Group20="Per-colour blob settings"
+  Label21="Colour 6 - identify number"
+  cParam21="0"   cParamLL21="0"   cParamHL21="1000"
+  Group21="Per-colour blob settings"
+  Label22="Colour 7 - hole fill area (px)"
+  cParam22="0"   cParamLL22="0"   cParamHL22="100000"
+  Group22="Per-colour blob settings"
+  Label23="Colour 7 - patch area (px)"
+  cParam23="200"   cParamLL23="0"   cParamHL23="100000"
+  Group23="Per-colour blob settings"
+  Label24="Colour 7 - identify number"
+  cParam24="0"   cParamLL24="0"   cParamHL24="1000"
+  Group24="Per-colour blob settings"
+  Label25="Colour 8 - hole fill area (px)"
+  cParam25="0"   cParamLL25="0"   cParamHL25="100000"
+  Group25="Per-colour blob settings"
+  Label26="Colour 8 - patch area (px)"
+  cParam26="200"   cParamLL26="0"   cParamHL26="100000"
+  Group26="Per-colour blob settings"
+  Label27="Colour 8 - identify number"
+  cParam27="0"   cParamLL27="0"   cParamHL27="1000"
+  Group27="Per-colour blob settings"
+
+  Label28="Judge basis"
+  dParam1="Amount Judge"
+  dParamVals1="Amount Judge,Category Judge"
+  Group28="Judge"
+  Label29="Category (for Category Judge)"
+  dParam2="Colour 1"
+  dParamVals2="Colour 1,Colour 2,Colour 3,Colour 4,Colour 5,Colour 6,Colour 7,Colour 8"
+  Group29="Judge"
+
+  rLabel1="C1 H,S,V"
+  rParamLL1="0,0,0"
+  rParamHL1="179,255,255"
+  rParamMin1="0,0,0"
+  rParamMax1="179,255,255"
+  rLabel2="C2 H,S,V"
+  rParamLL2="0,0,0"
+  rParamHL2="179,255,255"
+  rParamMin2="0,0,0"
+  rParamMax2="179,255,255"
+  rLabel3="C3 H,S,V"
+  rParamLL3="0,0,0"
+  rParamHL3="179,255,255"
+  rParamMin3="0,0,0"
+  rParamMax3="179,255,255"
+  rLabel4="C4 H,S,V"
+  rParamLL4="0,0,0"
+  rParamHL4="179,255,255"
+  rParamMin4="0,0,0"
+  rParamMax4="179,255,255"
+  rLabel5="C5 H,S,V"
+  rParamLL5="0,0,0"
+  rParamHL5="179,255,255"
+  rParamMin5="0,0,0"
+  rParamMax5="179,255,255"
+  rLabel6="C6 H,S,V"
+  rParamLL6="0,0,0"
+  rParamHL6="179,255,255"
+  rParamMin6="0,0,0"
+  rParamMax6="179,255,255"
+  rLabel7="C7 H,S,V"
+  rParamLL7="0,0,0"
+  rParamHL7="179,255,255"
+  rParamMin7="0,0,0"
+  rParamMax7="179,255,255"
+  rLabel8="C8 H,S,V"
+  rParamLL8="0,0,0"
+  rParamHL8="179,255,255"
+  rParamMin8="0,0,0"
+  rParamMax8="179,255,255"
+
+  tParam1="Colour 1"   tLabel1="Colour 1 name"
+  tGroup1="Colour names"
+  tParam2="Colour 2"   tLabel2="Colour 2 name"
+  tGroup2="Colour names"
+  tParam3="Colour 3"   tLabel3="Colour 3 name"
+  tGroup3="Colour names"
+  tParam4="Colour 4"   tLabel4="Colour 4 name"
+  tGroup4="Colour names"
+  tParam5="Colour 5"   tLabel5="Colour 5 name"
+  tGroup5="Colour names"
+  tParam6="Colour 6"   tLabel6="Colour 6 name"
+  tGroup6="Colour names"
+  tParam7="Colour 7"   tLabel7="Colour 7 name"
+  tGroup7="Colour names"
+  tParam8="Colour 8"   tLabel8="Colour 8 name"
+  tGroup8="Colour names"
+
+  bParam1="1"   bLabel1="Use global blob settings for every colour"
+  bGroup1="Blob settings"
+  bParam2="0"   bLabel2="Colour select revert (count everything OUTSIDE the ranges)"
+  bGroup2="Blob settings"
+
+  sKind1="1" sLabel1="DETECTION AREA - one rectangle to search inside"      sMax1="1" sPointMax1="0"
+  sKind2="4" sLabel2="SHIELDED AREA - polygons cut OUT of the search"       sMax2="4" sPointMax2="12"
+  sKind3="1" sLabel3="COLOUR SAMPLE - one per colour to find (up to 8)"     sMax3="8" sPointMax3="0"
+
+  iParam1="0"
+  iParam2="0"
+  iParam3="0"
+  iParam4="0"
+  iParam5="0"
+  iParam6="0"
+
+  mParam1="0"
+  mParam2="0"
+  mParam3="0"
+  mParam4="0"
+  mParam5="0"
+  mParam6="0"
+
+  MomentBasedModification="0"
+  ExactShapeROI="0"
+
+  UseFixture="0"
+  FixtureRef=""
+
+  ROI_x="0"
+  ROI_y="0"
+  ROI_W="1000"
+  ROI_H="1000"
+  DeltaX="0"
+  DeltaY="0"
+/>
+)XML";
+
+        sv_measurement_section::add(
+            ns_sv_vizbot_color_patch_count::xmlSnippet);
+    }
+};
+
+static sv_vizbot_color_patch_count sv_vizbot_color_patch_count_dummy;
+
+struct sv_vizbot_color_patch_count_archive_struct
+{
+    ns_sv_vizbot_color_patch_count::sv_vizbot_color_patch_count_args
+        sv_vizbot_color_patch_count_info1;
+};
+
+extern sv_vizbot_color_patch_count_archive_struct
+    sv_vizbot_color_patch_count_calib_archive_arr[NoOfCamera_for_subprogram];
+
+extern sv_vizbot_color_patch_count_archive_struct
+    sv_vizbot_color_patch_count_infer_archive_arr[NoOfParts_for_subprogram];
+
+#endif // SV_VIZBOT_COLOR_PATCH_COUNT_H

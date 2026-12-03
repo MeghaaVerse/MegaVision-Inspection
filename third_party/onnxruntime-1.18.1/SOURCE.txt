@@ -1,0 +1,11 @@
+ONNX Runtime 1.18.1 (CPU), official Microsoft build.
+Taken from the NuGet package Microsoft.ML.OnnxRuntime 1.18.1
+  https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.18.1/microsoft.ml.onnxruntime.1.18.1.nupkg
+  SHA-512 (base64) xUbAyWCyYHgmG2OBaPHAOsqvQIWTAJS59Ld01x8liiZHID8ACHEFBmcyVigGHxRtBs0WVm7D8pbSn0FMeSAhTQ==
+  (matches the hash NuGet publishes for the package)
+lib/x86_64  = runtimes/linux-x64/native/libonnxruntime.so    (needs glibc >= 2.27)
+lib/aarch64 = runtimes/linux-arm64/native/libonnxruntime.so
+include     = build/native/include
+Stored under the library's SONAME (libonnxruntime.so.1.18.1) and linked by full
+path, so no symlinks are needed and copying the folder anywhere keeps it working.
+Same version as the one the Pi's vizbot uses (/usr/local, 1.18.1).

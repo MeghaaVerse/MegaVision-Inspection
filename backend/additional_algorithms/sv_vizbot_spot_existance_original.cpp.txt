@@ -1,0 +1,1138 @@
+#include "sv_vizbot_spot_existance.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <iostream>
+#include <vector>
+
+sv_vizbot_spot_existance_archive_struct
+    sv_vizbot_spot_existance_calib_archive_arr[NoOfCamera_for_subprogram];
+
+sv_vizbot_spot_existance_archive_struct
+    sv_vizbot_spot_existance_infer_archive_arr[NoOfParts_for_subprogram];
+
+namespace ns_sv_vizbot_spot_existance
+{
+
+std::string xmlSnippet;
+
+enum ftri_mode
+{
+    OUTPUT_MM = 1,
+    OUTPUT_PIX = 2,
+    OUTPUT_TRUE_FALSE = 3
+};
+
+static inline int clamp_int(int value, int low, int high)
+{
+    return std::max(low, std::min(value, high));
+}
+
+static inline cv::Rect clip_rect(const cv::Rect& r, const cv::Size& size)
+{
+    return r & cv::Rect(0, 0, size.width, size.height);
+}
+
+static cv::Mat make_bgr(const cv::Mat& image)
+{
+    if (image.empty())
+        return cv::Mat();
+
+    if (image.channels() == 3)
+        return image.clone();
+
+    cv::Mat bgr;
+    cv::cvtColor(image, bgr, cv::COLOR_GRAY2BGR);
+    return bgr;
+}
+
+static void initialise_overlay(const cv::Mat& image, cv::Mat& overlay)
+{
+    if (image.empty())
+        return;
+
+    if (overlay.empty() || overlay.size() != image.size())
+    {
+        if (image.channels() == 1)
+            cv::cvtColor(image, overlay, cv::COLOR_GRAY2BGR);
+        else
+            overlay = image.clone();
+
+        return;
+    }
+
+    if (overlay.channels() == 1)
+        cv::cvtColor(overlay, overlay, cv::COLOR_GRAY2BGR);
+}
+
+static int set_ftri_mparams_as_true_false(
+        double output_val,
+        features* ftri,
+        bool& decision,
+        bool is_calib)
+{
+    (void)is_calib;
+
+    while (ftri->mParam.size() < 2)
+        ftri->mParam.push_back(0.0);
+
+    ftri->mParam[0] = output_val;
+    ftri->mParam[1] = output_val;
+
+    if (output_val <= 0)
+    {
+        ftri->decision = false;
+        decision = false;
+        ftri->defect_count++;
+    }
+    else
+    {
+        ftri->decision = true;
+    }
+
+    return 1;
+}
+
+static int set_ftri_mparams(
+        double output_val,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int mode)
+{
+    (void)mode;
+
+    return set_ftri_mparams_as_true_false(
+        output_val,
+        ftri,
+        decision,
+        is_calib);
+}
+
+static void get_current_program_info(
+        sv_vizbot_spot_existance_archive_struct*& info1_out,
+        features* ftri,
+        bool is_calib,
+        int frame_idx)
+{
+    if (is_calib)
+    {
+        const int idx = clamp_int(
+            ftri->cam_id - 1,
+            0,
+            NoOfCamera_for_subprogram - 1);
+
+        info1_out =
+            &sv_vizbot_spot_existance_calib_archive_arr[idx];
+    }
+    else
+    {
+        const int idx = clamp_int(
+            frame_idx,
+            0,
+            NoOfParts_for_subprogram - 1);
+
+        info1_out =
+            &sv_vizbot_spot_existance_infer_archive_arr[idx];
+    }
+}
+
+static void draw_common_rois(
+        cv::Mat& overlay,
+        const sv_vizbot_spot_existance_args& info1)
+{
+    if (info1.roi1.width > 0 && info1.roi1.height > 0)
+    {
+        cv::rectangle(
+            overlay,
+            info1.roi1,
+            cv::Scalar(255, 0, 0),
+            info1.lt,
+            cv::LINE_AA);
+
+        cv::putText(
+            overlay,
+            "ROI 1",
+            cv::Point(info1.roi1.x, std::max(25, info1.roi1.y - 8)),
+            cv::FONT_HERSHEY_SIMPLEX,
+            0.6,
+            cv::Scalar(255, 0, 0),
+            2,
+            cv::LINE_AA);
+    }
+
+    if (info1.roi2.width > 0 && info1.roi2.height > 0 && info1.roi2 != info1.roi1)
+    {
+        cv::rectangle(
+            overlay,
+            info1.roi2,
+            cv::Scalar(255, 255, 0),
+            info1.lt,
+            cv::LINE_AA);
+
+        cv::putText(
+            overlay,
+            "ROI 2",
+            cv::Point(info1.roi2.x, std::max(25, info1.roi2.y - 8)),
+            cv::FONT_HERSHEY_SIMPLEX,
+            0.6,
+            cv::Scalar(255, 255, 0),
+            2,
+            cv::LINE_AA);
+    }
+}
+
+static void preprocess_for_gray_area(
+        const cv::Mat& gray,
+        const sv_vizbot_spot_existance_args& info1,
+        cv::Mat& binOut)
+{
+    if (gray.empty())
+        return;
+
+    cv::Mat gray8;
+    if (gray.depth() != CV_8U)
+    {
+        double minVal = 0.0, maxVal = 0.0;
+        cv::minMaxLoc(gray, &minVal, &maxVal);
+        if (maxVal > minVal)
+            gray.convertTo(gray8, CV_8U, 255.0 / (maxVal - minVal), -minVal * 255.0 / (maxVal - minVal));
+        else
+            gray.convertTo(gray8, CV_8U);
+    }
+    else
+    {
+        gray8 = gray;
+    }
+
+    int gmin = clamp_int(info1.thresh_min, 0, 255);
+    int gmax = clamp_int(info1.thresh_max, 0, 255);
+    if (gmin > gmax)
+        std::swap(gmin, gmax);
+
+    cv::inRange(gray8, cv::Scalar(gmin), cv::Scalar(gmax), binOut);
+
+    if (info1.reverseRange)
+        cv::bitwise_not(binOut, binOut);
+}
+
+static int process_single_roi(
+        const cv::Mat& bgr,
+        const cv::Rect& roiRect,
+        const sv_vizbot_spot_existance_args& info1,
+        cv::Mat& OverlayImage)
+{
+    const cv::Rect r = clip_rect(roiRect, bgr.size());
+    if (r.width <= 0 || r.height <= 0)
+        return 0;
+
+    cv::Mat gray;
+    cv::cvtColor(bgr(r), gray, cv::COLOR_BGR2GRAY);
+
+    cv::Mat bin;
+    preprocess_for_gray_area(gray, info1, bin);
+
+    cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
+    cv::morphologyEx(bin, bin, cv::MORPH_OPEN, kernel);
+    cv::morphologyEx(bin, bin, cv::MORPH_CLOSE, kernel);
+
+    cv::Mat labels, stats, centroids;
+    int nLabels = cv::connectedComponentsWithStats(bin, labels, stats, centroids, 8, CV_32S);
+
+    int spotCount = 0;
+    for (int label = 1; label < nLabels; label++)
+    {
+        int area = stats.at<int>(label, cv::CC_STAT_AREA);
+        if (area < info1.minArea || area > info1.maxArea)
+            continue;
+
+        spotCount++;
+
+        int x = stats.at<int>(label, cv::CC_STAT_LEFT);
+        int y = stats.at<int>(label, cv::CC_STAT_TOP);
+        int w = stats.at<int>(label, cv::CC_STAT_WIDTH);
+        int h = stats.at<int>(label, cv::CC_STAT_HEIGHT);
+
+        cv::rectangle(OverlayImage, cv::Rect(x + r.x, y + r.y, w, h), cv::Scalar(0, 255, 0), info1.lt, cv::LINE_AA);
+
+        char txt[64];
+        std::snprintf(txt, sizeof(txt), "%d", area);
+        cv::putText(OverlayImage, txt, cv::Point(x + r.x, y + r.y), cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 255), info1.lt, cv::LINE_AA);
+    }
+
+    return spotCount;
+}
+
+
+//======================================================================
+// CALIBRATION
+//======================================================================
+double spot_existance_calib(
+    cv::Mat _img,
+    sv_vizbot_spot_existance_args& info1,
+    cv::Mat& OverlayImage)
+{
+    info1.last_error.clear();
+    info1.template_valid = false;
+    info1.pass = false;
+
+    if (_img.empty())
+    {
+        info1.last_error = "empty image";
+        return -1;
+    }
+
+    cv::Mat bgr = make_bgr(_img);
+    initialise_overlay(bgr, OverlayImage);
+
+    info1.roi1 = clip_rect(info1.roi1, bgr.size());
+    info1.roi2 = clip_rect(info1.roi2, bgr.size());
+
+    // -------------------------------------------------------
+    // ROI 1 must be valid
+    // -------------------------------------------------------
+    if (info1.roi1.width <= 0 ||
+        info1.roi1.height <= 0)
+    {
+        info1.last_error = "Select ROI 1 first";
+        return -1;
+    }
+
+    // -------------------------------------------------------
+    // PROCESS ROI 1
+    // -------------------------------------------------------
+    info1.spot_count_roi1 =
+        process_single_roi(
+            bgr,
+            info1.roi1,
+            info1,
+            OverlayImage);
+
+    // -------------------------------------------------------
+    // PROCESS ROI 2
+    // -------------------------------------------------------
+    info1.spot_count_roi2 = 0;
+
+    if (info1.roi2.width > 0 &&
+        info1.roi2.height > 0 &&
+        info1.roi2 != info1.roi1)
+    {
+        info1.spot_count_roi2 =
+            process_single_roi(
+                bgr,
+                info1.roi2,
+                info1,
+                OverlayImage);
+    }
+
+    // -------------------------------------------------------
+    // TOTAL SPOT COUNT
+    // -------------------------------------------------------
+    info1.total_spot_count =
+        info1.spot_count_roi1 +
+        info1.spot_count_roi2;
+
+    // Simple indication whether at least one spot exists
+    info1.spot_detected =
+        (info1.total_spot_count > 0);
+
+    // -------------------------------------------------------
+    // FINAL DECISION LOGIC
+    //
+    // existOK == true
+    // ----------------
+    // Spots are expected.
+    //
+    // count < spot_count_max  -> NG
+    // count >= spot_count_max -> OK
+    //
+    //
+    // existOK == false
+    // -----------------
+    // Spots are NOT expected.
+    // A small number of spots can be ignored.
+    //
+    // count < spot_count_max  -> OK
+    // count >= spot_count_max -> NG
+    // -------------------------------------------------------
+    if (info1.existOK)
+    {
+        info1.pass =
+            (info1.total_spot_count >= info1.spot_count_max);
+    }
+    else
+    {
+        info1.pass =
+            (info1.total_spot_count < info1.spot_count_max);
+    }
+
+    info1.template_valid = true;
+
+    draw_common_rois(
+        OverlayImage,
+        info1);
+
+    // -------------------------------------------------------
+    // OVERLAY TEXT
+    // -------------------------------------------------------
+    char roi1Text[128];
+
+    std::snprintf(
+        roi1Text,
+        sizeof(roi1Text),
+        "ROI1 SPOTS: %d",
+        info1.spot_count_roi1);
+
+    cv::putText(
+        OverlayImage,
+        roi1Text,
+        cv::Point(25, 40),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.65,
+        cv::Scalar(255, 255, 0),
+        2,
+        cv::LINE_AA);
+
+
+    char roi2Text[128];
+
+    std::snprintf(
+        roi2Text,
+        sizeof(roi2Text),
+        "ROI2 SPOTS: %d",
+        info1.spot_count_roi2);
+
+    cv::putText(
+        OverlayImage,
+        roi2Text,
+        cv::Point(25, 75),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.65,
+        cv::Scalar(255, 255, 0),
+        2,
+        cv::LINE_AA);
+
+
+    char totalText[128];
+
+    std::snprintf(
+        totalText,
+        sizeof(totalText),
+        "TOTAL SPOTS: %d",
+        info1.total_spot_count);
+
+    cv::putText(
+        OverlayImage,
+        totalText,
+        cv::Point(25, 110),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.65,
+        cv::Scalar(255, 255, 0),
+        2,
+        cv::LINE_AA);
+
+
+    char countThresholdText[128];
+
+    std::snprintf(
+        countThresholdText,
+        sizeof(countThresholdText),
+        "SPOT COUNT THRESHOLD: %d",
+        info1.spot_count_max);
+
+    cv::putText(
+        OverlayImage,
+        countThresholdText,
+        cv::Point(25, 145),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.65,
+        cv::Scalar(255, 255, 0),
+        2,
+        cv::LINE_AA);
+
+
+    cv::putText(
+        OverlayImage,
+        info1.existOK
+            ? "MODE: SPOT EXIST OK"
+            : "MODE: SPOT EXIST NG",
+        cv::Point(25, 180),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.65,
+        cv::Scalar(255, 255, 0),
+        2,
+        cv::LINE_AA);
+
+
+    cv::putText(
+        OverlayImage,
+        info1.pass ? "OK" : "NG",
+        cv::Point(25, 225),
+        cv::FONT_HERSHEY_DUPLEX,
+        1.0,
+        info1.pass
+            ? cv::Scalar(0, 255, 0)
+            : cv::Scalar(0, 0, 255),
+        3,
+        cv::LINE_AA);
+
+    return 1;
+}
+
+
+//======================================================================
+// INFERENCE
+//======================================================================
+
+double spot_existance_infer(
+    cv::Mat _img,
+    sv_vizbot_spot_existance_args& info1,
+    cv::Mat& OverlayImage)
+{
+    info1.last_error.clear();
+    info1.pass = false;
+
+    if (_img.empty())
+    {
+        info1.last_error = "empty image";
+        return -1;
+    }
+
+    cv::Mat bgr = make_bgr(_img);
+    initialise_overlay(bgr, OverlayImage);
+
+    info1.roi1 = clip_rect(info1.roi1, bgr.size());
+    info1.roi2 = clip_rect(info1.roi2, bgr.size());
+
+    // -------------------------------------------------------
+    // ROI 1 must be valid
+    // -------------------------------------------------------
+    if (info1.roi1.width <= 0 ||
+        info1.roi1.height <= 0)
+    {
+        info1.last_error = "invalid ROI 1";
+        return -1;
+    }
+
+    // -------------------------------------------------------
+    // PROCESS ROI 1
+    // -------------------------------------------------------
+    info1.spot_count_roi1 =
+        process_single_roi(
+            bgr,
+            info1.roi1,
+            info1,
+            OverlayImage);
+
+    // -------------------------------------------------------
+    // PROCESS ROI 2
+    // -------------------------------------------------------
+    info1.spot_count_roi2 = 0;
+
+    if (info1.roi2.width > 0 &&
+        info1.roi2.height > 0 &&
+        info1.roi2 != info1.roi1)
+    {
+        info1.spot_count_roi2 =
+            process_single_roi(
+                bgr,
+                info1.roi2,
+                info1,
+                OverlayImage);
+    }
+
+    // -------------------------------------------------------
+    // TOTAL SPOTS
+    // -------------------------------------------------------
+    info1.total_spot_count =
+        info1.spot_count_roi1 +
+        info1.spot_count_roi2;
+
+    info1.spot_detected =
+        (info1.total_spot_count > 0);
+
+    // =======================================================
+    // FINAL COUNT DECISION
+    // =======================================================
+    //
+    // EXIST OK = YES
+    //
+    // Example threshold = 100:
+    //
+    //  0   -> NG
+    //  50  -> NG
+    //  99  -> NG
+    //  100 -> OK
+    //  101 -> OK
+    //
+    //
+    // EXIST OK = NO
+    //
+    // Example threshold = 100:
+    //
+    //  0   -> OK
+    //  50  -> OK
+    //  99  -> OK
+    //  100 -> NG
+    //  101 -> NG
+    // =======================================================
+
+    if (info1.existOK)
+    {
+        // Spots SHOULD exist.
+        // Need minimum spot_count_max spots.
+        info1.pass =
+            (info1.total_spot_count >= info1.spot_count_max);
+    }
+    else
+    {
+        // Spots SHOULD NOT exist.
+        // Counts below spot_count_max are ignored/allowed.
+        info1.pass =
+            (info1.total_spot_count < info1.spot_count_max);
+    }
+
+    // -------------------------------------------------------
+    // DRAW ROIs
+    // -------------------------------------------------------
+    draw_common_rois(
+        OverlayImage,
+        info1);
+
+    // -------------------------------------------------------
+    // ROI 1 COUNT
+    // -------------------------------------------------------
+    char roi1Text[128];
+
+    std::snprintf(
+        roi1Text,
+        sizeof(roi1Text),
+        "ROI1 SPOTS: %d",
+        info1.spot_count_roi1);
+
+    cv::putText(
+        OverlayImage,
+        roi1Text,
+        cv::Point(25, 40),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.65,
+        cv::Scalar(255, 255, 0),
+        2,
+        cv::LINE_AA);
+
+    // -------------------------------------------------------
+    // ROI 2 COUNT
+    // -------------------------------------------------------
+    char roi2Text[128];
+
+    std::snprintf(
+        roi2Text,
+        sizeof(roi2Text),
+        "ROI2 SPOTS: %d",
+        info1.spot_count_roi2);
+
+    cv::putText(
+        OverlayImage,
+        roi2Text,
+        cv::Point(25, 75),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.65,
+        cv::Scalar(255, 255, 0),
+        2,
+        cv::LINE_AA);
+
+    // -------------------------------------------------------
+    // TOTAL SPOT COUNT
+    // -------------------------------------------------------
+    char totalText[128];
+
+    std::snprintf(
+        totalText,
+        sizeof(totalText),
+        "TOTAL SPOTS: %d",
+        info1.total_spot_count);
+
+    cv::putText(
+        OverlayImage,
+        totalText,
+        cv::Point(25, 110),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.70,
+        cv::Scalar(255, 255, 0),
+        2,
+        cv::LINE_AA);
+
+    // -------------------------------------------------------
+    // COUNT THRESHOLD
+    // -------------------------------------------------------
+    char thresholdText[128];
+
+    std::snprintf(
+        thresholdText,
+        sizeof(thresholdText),
+        "SPOT COUNT: %d",
+        info1.spot_count_max);
+
+    cv::putText(
+        OverlayImage,
+        thresholdText,
+        cv::Point(25, 145),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.65,
+        cv::Scalar(255, 255, 0),
+        2,
+        cv::LINE_AA);
+
+    // -------------------------------------------------------
+    // MODE
+    // -------------------------------------------------------
+    cv::putText(
+        OverlayImage,
+        info1.existOK
+            ? "MODE: SPOT EXIST OK"
+            : "MODE: SPOT EXIST NG",
+        cv::Point(25, 180),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.65,
+        cv::Scalar(255, 255, 0),
+        2,
+        cv::LINE_AA);
+
+    // -------------------------------------------------------
+    // FINAL OK / NG
+    // -------------------------------------------------------
+    cv::putText(
+        OverlayImage,
+        info1.pass ? "OK" : "NG",
+        cv::Point(25, 225),
+        cv::FONT_HERSHEY_DUPLEX,
+        1.0,
+        info1.pass
+            ? cv::Scalar(0, 255, 0)
+            : cv::Scalar(0, 0, 255),
+        3,
+        cv::LINE_AA);
+
+    // -------------------------------------------------------
+    // RETURN
+    // -------------------------------------------------------
+    return info1.pass ? 1 : -1;
+}
+
+double spot_existance_caller(
+    cv::Mat _img,
+    cv::Rect rt,
+    common_variables1_args& camera_info1,
+    cv::Mat& OverlayImage,
+    features* ftri,
+    bool& decision,
+    bool is_calib,
+    int frame_idx)
+{
+    (void)camera_info1;
+
+    if (_img.empty() || ftri == nullptr)
+    {
+        decision = false;
+        return -1;
+    }
+
+    sv_vizbot_spot_existance_archive_struct* program_info1_ptr = nullptr;
+
+    get_current_program_info(
+        program_info1_ptr,
+        ftri,
+        is_calib,
+        frame_idx);
+
+    if (program_info1_ptr == nullptr)
+    {
+        decision = false;
+        return -1;
+    }
+
+    sv_vizbot_spot_existance_args& info1 =
+        program_info1_ptr->sv_vizbot_spot_existance_info1;
+
+    // ============================================================
+    // PARAMETER EXTRACTION
+    //
+    // cParam:
+    // [0] = thresh_min
+    // [1] = thresh_max
+    // [2] = minArea
+    // [3] = maxArea
+    // [4] = spot_count_max
+    //
+    // dParam:
+    // [0] = reverseRange
+    // [1] = existOK
+    // ============================================================
+
+    if (ftri->cParam.size() > 0)
+    {
+        info1.thresh_min =
+            clamp_int(
+                static_cast<int>(ftri->cParam[0]),
+                0,
+                255);
+    }
+
+    if (ftri->cParam.size() > 1)
+    {
+        info1.thresh_max =
+            clamp_int(
+                static_cast<int>(ftri->cParam[1]),
+                0,
+                255);
+    }
+
+    if (ftri->cParam.size() > 2)
+    {
+        info1.minArea =
+            std::max(
+                0,
+                static_cast<int>(ftri->cParam[2]));
+    }
+
+    if (ftri->cParam.size() > 3)
+    {
+        info1.maxArea =
+            std::max(
+                0,
+                static_cast<int>(ftri->cParam[3]));
+    }
+
+    // ------------------------------------------------------------
+    // NEW: SPOT COUNT MAX
+    // ------------------------------------------------------------
+    if (ftri->cParam.size() > 4)
+    {
+        info1.spot_count_max =
+            std::max(
+                0,
+                static_cast<int>(ftri->cParam[4]));
+    }
+
+    // ------------------------------------------------------------
+    // REVERSE RANGE DROPDOWN
+    // ------------------------------------------------------------
+    if (ftri->dParam.size() > 0)
+    {
+        info1.reverseRange =
+            (static_cast<int>(ftri->dParam[0]) != 0);
+    }
+    else if (ftri->cParam.size() > 5)
+    {
+        info1.reverseRange =
+            (static_cast<int>(ftri->cParam[5]) != 0);
+    }
+
+    // ------------------------------------------------------------
+    // SPOT EXISTENCE OK / NG DROPDOWN
+    // ------------------------------------------------------------
+    if (ftri->dParam.size() > 1)
+    {
+        info1.existOK =
+            (static_cast<int>(ftri->dParam[1]) != 0);
+    }
+    else if (ftri->cParam.size() > 6)
+    {
+        info1.existOK =
+            (static_cast<int>(ftri->cParam[6]) != 0);
+    }
+
+    // ============================================================
+    // INITIALISE OVERLAY
+    // ============================================================
+
+    initialise_overlay(
+        _img,
+        OverlayImage);
+
+    double output_val = -1;
+
+    // ============================================================
+    // CALIBRATION
+    // ============================================================
+
+    if (is_calib)
+    {
+        const cv::Rect frame(
+            0,
+            0,
+            _img.cols,
+            _img.rows);
+
+        std::vector<cv::Rect> validROIs;
+
+        validROIs.reserve(
+            MAX_ROI_COUNT);
+
+        for (size_t i = 0;
+             i < ftri->ToolROIsIn.size() &&
+             validROIs.size() <
+                 static_cast<size_t>(MAX_ROI_COUNT);
+             ++i)
+        {
+            const cv::Rect r =
+                ftri->ToolROIsIn[i] &
+                frame;
+
+            if (r.width > 0 &&
+                r.height > 0)
+            {
+                validROIs.push_back(r);
+            }
+        }
+
+        // --------------------------------------------------------
+        // Keep maximum allowed ROI count
+        // --------------------------------------------------------
+        if (ftri->ToolROIsIn.size() >
+            static_cast<size_t>(MAX_ROI_COUNT))
+        {
+            ftri->ToolROIsIn.resize(
+                MAX_ROI_COUNT);
+        }
+
+        // --------------------------------------------------------
+        // If no ToolROI is available, use rt
+        // --------------------------------------------------------
+        if (validROIs.empty() &&
+            rt.width > 0 &&
+            rt.height > 0)
+        {
+            cv::Rect r =
+                rt & frame;
+
+            if (r.width > 0 &&
+                r.height > 0)
+            {
+                validROIs.push_back(r);
+            }
+        }
+
+        // --------------------------------------------------------
+        // RESET ROI INFO
+        // --------------------------------------------------------
+        info1.roi1 =
+            cv::Rect();
+
+        info1.roi2 =
+            cv::Rect();
+
+        info1.active_roi_count = 0;
+
+        // --------------------------------------------------------
+        // NO ROI
+        // --------------------------------------------------------
+        if (validROIs.empty())
+        {
+            info1.last_error =
+                "Select ROI 1 first";
+
+            cv::putText(
+                OverlayImage,
+                info1.last_error,
+                cv::Point(25, 40),
+                cv::FONT_HERSHEY_DUPLEX,
+                0.65,
+                cv::Scalar(0, 0, 255),
+                2,
+                cv::LINE_AA);
+
+            set_ftri_mparams(
+                -1,
+                ftri,
+                decision,
+                is_calib,
+                OUTPUT_TRUE_FALSE);
+
+            return 1;
+        }
+
+        // --------------------------------------------------------
+        // ROI 1
+        // --------------------------------------------------------
+        info1.roi1 =
+            validROIs[0];
+
+        // --------------------------------------------------------
+        // ONLY ROI 1 SELECTED
+        // --------------------------------------------------------
+        if (validROIs.size() == 1)
+        {
+            info1.roi2 =
+                validROIs[0];
+
+            info1.active_roi_count = 1;
+
+            info1.last_error =
+                "ROI 1 selected. Select ROI 2.";
+        }
+
+        // --------------------------------------------------------
+        // ROI 1 + ROI 2 SELECTED
+        // --------------------------------------------------------
+        else
+        {
+            info1.roi2 =
+                validROIs[1];
+
+            info1.active_roi_count = 2;
+
+            info1.last_error.clear();
+        }
+
+        // --------------------------------------------------------
+        // STORE CALIBRATION ROIS
+        // --------------------------------------------------------
+        ftri->ToolROIsIn_calib.clear();
+
+        for (size_t i = 0;
+             i < validROIs.size();
+             ++i)
+        {
+            ftri->ToolROIsIn_calib.push_back(
+                validROIs[i]);
+        }
+
+        // --------------------------------------------------------
+        // RUN CALIBRATION
+        // --------------------------------------------------------
+        output_val =
+            spot_existance_calib(
+                _img,
+                info1,
+                OverlayImage);
+    }
+
+    // ============================================================
+    // INFERENCE
+    // ============================================================
+
+    else
+    {
+        const int camIdx =
+            clamp_int(
+                ftri->cam_id - 1,
+                0,
+                NoOfCamera_for_subprogram - 1);
+
+        const sv_vizbot_spot_existance_args& calibInfo =
+            sv_vizbot_spot_existance_calib_archive_arr[camIdx]
+                .sv_vizbot_spot_existance_info1;
+
+        // --------------------------------------------------------
+        // COPY CALIBRATED ROI / STATE
+        // --------------------------------------------------------
+        info1.template_valid =
+            calibInfo.template_valid;
+
+        info1.active_roi_count =
+            calibInfo.active_roi_count;
+
+        info1.roi1 =
+            calibInfo.roi1;
+
+        info1.roi2 =
+            calibInfo.roi2;
+
+        // --------------------------------------------------------
+        // FALLBACK ROI
+        // --------------------------------------------------------
+        if (info1.roi1.width <= 0 ||
+            info1.roi1.height <= 0)
+        {
+            const cv::Rect frame(
+                0,
+                0,
+                _img.cols,
+                _img.rows);
+
+            info1.roi1 =
+                (rt.width > 0 &&
+                 rt.height > 0)
+                    ? (rt & frame)
+                    : frame;
+
+            info1.roi2 =
+                info1.roi1;
+        }
+
+        // --------------------------------------------------------
+        // RUN INFERENCE
+        // --------------------------------------------------------
+        output_val =
+            spot_existance_infer(
+                _img,
+                info1,
+                OverlayImage);
+    }
+
+    // ============================================================
+    // ERROR OVERLAY
+    // ============================================================
+
+    if (output_val < 0 &&
+        !info1.last_error.empty())
+    {
+        cv::putText(
+            OverlayImage,
+            "SPOT EXISTENCE: " +
+                info1.last_error,
+            cv::Point(25, 125),
+            cv::FONT_HERSHEY_DUPLEX,
+            0.65,
+            cv::Scalar(0, 0, 255),
+            2,
+            cv::LINE_AA);
+    }
+
+    // ============================================================
+    // OUTPUT
+    // ============================================================
+
+    set_ftri_mparams(
+        output_val,
+        ftri,
+        decision,
+        is_calib,
+        OUTPUT_TRUE_FALSE);
+
+    return 1;
+}
+
+double sv_vizbot_spot_existance_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx)
+{
+    return spot_existance_caller(_img, rt, camera_info1, OverlayImage, ftri, decision, is_calib, frame_idx);
+}
+
+double templatefn_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx)
+{
+    return spot_existance_caller(_img, rt, camera_info1, OverlayImage, ftri, decision, is_calib, frame_idx);
+}
+
+} // namespace ns_sv_vizbot_spot_existance
+
+
+
+

@@ -1,0 +1,1034 @@
+#include "sv_vizbot_color_patch_count.h"
+
+#include "vision/FixtureBinding.h"
+#include "vision/FixtureLocator.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+sv_vizbot_color_patch_count_archive_struct
+    sv_vizbot_color_patch_count_calib_archive_arr[NoOfCamera_for_subprogram];
+
+sv_vizbot_color_patch_count_archive_struct
+    sv_vizbot_color_patch_count_infer_archive_arr[NoOfParts_for_subprogram];
+
+namespace ns_sv_vizbot_color_patch_count
+{
+
+std::string xmlSnippet;
+
+static inline int clamp_int(int v, int lo, int hi)
+{
+    return std::max(lo, std::min(v, hi));
+}
+
+static inline cv::Rect clip_rect(const cv::Rect& r, const cv::Size& s)
+{
+    return r & cv::Rect(0, 0, s.width, s.height);
+}
+
+static cv::Mat make_bgr(const cv::Mat& image)
+{
+    if (image.empty())
+        return cv::Mat();
+
+    if (image.channels() == 3)
+        return image.clone();
+
+    cv::Mat bgr;
+    cv::cvtColor(image, bgr, cv::COLOR_GRAY2BGR);
+    return bgr;
+}
+
+static void initialise_overlay(const cv::Mat& image, cv::Mat& overlay)
+{
+    if (image.empty())
+        return;
+
+    if (overlay.empty() || overlay.size() != image.size())
+    {
+        if (image.channels() == 1)
+            cv::cvtColor(image, overlay, cv::COLOR_GRAY2BGR);
+        else
+            overlay = image.clone();
+        return;
+    }
+
+    if (overlay.channels() == 1)
+        cv::cvtColor(overlay, overlay, cv::COLOR_GRAY2BGR);
+}
+
+/** A distinct outline colour per configured colour, for the overlay only. */
+static cv::Scalar patch_color(int index)
+{
+    static const cv::Scalar table[MAX_PATCH_COLORS] = {
+        cv::Scalar(255,   0, 255), cv::Scalar(  0, 255, 255),
+        cv::Scalar(255, 255,   0), cv::Scalar(  0, 255,   0),
+        cv::Scalar(255, 128,   0), cv::Scalar(128,   0, 255),
+        cv::Scalar(  0, 128, 255), cv::Scalar(255,   0, 128)
+    };
+    return table[clamp_int(index, 0, MAX_PATCH_COLORS - 1)];
+}
+
+static double percentile(std::vector<int>& v, double f)
+{
+    if (v.empty())
+        return 0.0;
+
+    f = std::max(0.0, std::min(1.0, f));
+
+    const size_t i = static_cast<size_t>(
+        std::round(f * static_cast<double>(v.size() - 1)));
+
+    std::nth_element(v.begin(), v.begin() + i, v.end());
+    return v[i];
+}
+
+/** Shortest distance between two hues on the 0..179 circle. */
+static inline float hue_difference(float a, float b)
+{
+    const float d = std::fabs(a - b);
+    return std::min(d, 180.0f - d);
+}
+
+/*
+ * Learn one colour's HSV box from a drawn sample.
+ *
+ * Hue is averaged as an ANGLE and the spread taken as a distance around that
+ * angle, so a red sitting either side of the 0/179 seam produces a band that
+ * wraps through 0 rather than one that spans the whole circle. Saturation and
+ * value are taken at the 5th and 95th percentile so a single reflection cannot
+ * stretch the box.
+ *
+ * Grey, white and very dark pixels have no meaningful hue and are skipped.
+ */
+static bool learn_from_sample(const cv::Mat& bgr,
+                              const cv::Rect& roi,
+                              sv_color_patch_def& def,
+                              std::string& error)
+{
+    const cv::Rect r = clip_rect(roi, bgr.size());
+
+    if (r.width <= 0 || r.height <= 0)
+    {
+        error = def.name + ": sample area is outside the image";
+        return false;
+    }
+
+    cv::Mat hsv;
+    cv::cvtColor(bgr(r), hsv, cv::COLOR_BGR2HSV);
+
+    double sumCos = 0.0, sumSin = 0.0;
+    std::vector<int> sVals, vVals;
+    sVals.reserve(hsv.total());
+    vVals.reserve(hsv.total());
+
+    for (int y = 0; y < hsv.rows; ++y)
+    {
+        const cv::Vec3b* row = hsv.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < hsv.cols; ++x)
+        {
+            const cv::Vec3b p = row[x];
+            if (p[1] < 20 || p[2] < 20)
+                continue;
+
+            const double a = (static_cast<double>(p[0]) / 180.0) * 2.0 * CV_PI;
+            sumCos += std::cos(a);
+            sumSin += std::sin(a);
+            sVals.push_back(p[1]);
+            vVals.push_back(p[2]);
+        }
+    }
+
+    if (sVals.size() < 10)
+    {
+        error = def.name + ": sample has no usable colour (grey, white or black "
+                           "has no hue)";
+        return false;
+    }
+
+    double meanAngle = std::atan2(sumSin, sumCos);
+    if (meanAngle < 0.0)
+        meanAngle += 2.0 * CV_PI;
+
+    const float meanHue =
+        static_cast<float>(meanAngle * 180.0 / (2.0 * CV_PI));
+
+    std::vector<int> hDist;
+    hDist.reserve(sVals.size());
+    for (int y = 0; y < hsv.rows; ++y)
+    {
+        const cv::Vec3b* row = hsv.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < hsv.cols; ++x)
+        {
+            const cv::Vec3b p = row[x];
+            if (p[1] < 20 || p[2] < 20)
+                continue;
+            hDist.push_back(static_cast<int>(
+                std::lround(hue_difference(static_cast<float>(p[0]), meanHue))));
+        }
+    }
+
+    const int spread = std::max(3, static_cast<int>(percentile(hDist, 0.95)));
+
+    // Wrap into 0..179; hLow above hHigh is how a band through 0 is written.
+    auto wrap = [](int h) { return ((h % 180) + 180) % 180; };
+    def.hLow  = wrap(static_cast<int>(std::lround(meanHue)) - spread);
+    def.hHigh = wrap(static_cast<int>(std::lround(meanHue)) + spread);
+
+    std::vector<int> sL = sVals, sH = sVals, vL = vVals, vH = vVals;
+    def.sLow  = clamp_int(static_cast<int>(percentile(sL, 0.05)) - 10, 0, 255);
+    def.sHigh = clamp_int(static_cast<int>(percentile(sH, 0.95)) + 10, 0, 255);
+    def.vLow  = clamp_int(static_cast<int>(percentile(vL, 0.05)) - 10, 0, 255);
+    def.vHigh = clamp_int(static_cast<int>(percentile(vH, 0.95)) + 10, 0, 255);
+
+    def.sample_roi  = r;
+    def.from_sample = true;
+    def.valid       = true;
+    return true;
+}
+
+/*
+ * inRange, but the hue band may run through 0.
+ *
+ * cv::inRange alone cannot express that: asking for 170..10 matches nothing,
+ * because it tests low <= value <= high per channel. Red is the colour this
+ * matters for, and it is the one industrial parts use most.
+ */
+static cv::Mat mask_for(const cv::Mat& hsv, const sv_color_patch_def& d)
+{
+    cv::Mat m;
+
+    if (d.hLow <= d.hHigh)
+    {
+        cv::inRange(hsv,
+                    cv::Scalar(d.hLow,  d.sLow, d.vLow),
+                    cv::Scalar(d.hHigh, d.sHigh, d.vHigh), m);
+    }
+    else
+    {
+        cv::Mat lowEnd, highEnd;
+        cv::inRange(hsv,
+                    cv::Scalar(0, d.sLow, d.vLow),
+                    cv::Scalar(d.hHigh, d.sHigh, d.vHigh), lowEnd);
+        cv::inRange(hsv,
+                    cv::Scalar(d.hLow, d.sLow, d.vLow),
+                    cv::Scalar(179, d.sHigh, d.vHigh), highEnd);
+        cv::bitwise_or(lowEnd, highEnd, m);
+    }
+
+    return m;
+}
+
+/*
+ * Fill internal holes smaller than maxArea.
+ *
+ * RETR_CCOMP puts outer boundaries at the top level and holes one level down,
+ * so a contour with a parent IS a hole. Filling the small ones keeps a patch
+ * with a speck of glare in the middle as one patch instead of a ring.
+ */
+static void fill_small_holes(cv::Mat& mask, int maxArea)
+{
+    if (maxArea <= 0)
+        return;
+
+    std::vector<std::vector<cv::Point>> contours;
+    std::vector<cv::Vec4i> hierarchy;
+    cv::findContours(mask.clone(), contours, hierarchy,
+                     cv::RETR_CCOMP, cv::CHAIN_APPROX_SIMPLE);
+
+    for (size_t i = 0; i < contours.size(); ++i)
+    {
+        if (hierarchy[i][3] < 0)
+            continue;   // not a hole
+
+        if (std::fabs(cv::contourArea(contours[i])) <= maxArea)
+            cv::drawContours(mask, contours, static_cast<int>(i),
+                             cv::Scalar(255), cv::FILLED);
+    }
+}
+
+static void set_mparams(int count, bool pass, features* ftri, bool& decision)
+{
+    while (ftri->mParam.size() < 2)
+        ftri->mParam.push_back(0.0);
+
+    ftri->mParam[0] = static_cast<double>(count);
+    ftri->mParam[1] = static_cast<double>(count);
+
+    ftri->decision = pass;
+
+    if (!pass)
+    {
+        decision = false;
+        ftri->defectCount++;
+    }
+}
+
+static void get_current_program_info(
+        sv_vizbot_color_patch_count_archive_struct*& out,
+        features* ftri, bool is_calib, int frame_idx)
+{
+    if (is_calib)
+        out = &sv_vizbot_color_patch_count_calib_archive_arr[
+            clamp_int(ftri->cam_id - 1, 0, NoOfCamera_for_subprogram - 1)];
+    else
+        out = &sv_vizbot_color_patch_count_infer_archive_arr[
+            clamp_int(frame_idx, 0, NoOfParts_for_subprogram - 1)];
+}
+
+/** The region actually searched: the detection rectangle less the shields. */
+static cv::Mat build_search_mask(const sv_vizbot_color_patch_count_args& info1,
+                                 const cv::Size& size)
+{
+    cv::Mat m = cv::Mat::zeros(size, CV_8UC1);
+    cv::rectangle(m, info1.detection_roi, cv::Scalar(255), cv::FILLED);
+
+    for (const std::vector<cv::Point>& poly : info1.shields)
+        if (poly.size() >= 3)
+            cv::fillPoly(m, std::vector<std::vector<cv::Point>>{poly},
+                         cv::Scalar(0));
+
+    return m;
+}
+
+//============================================================
+// CALIBRATION -- learn every colour that has a sample drawn
+//============================================================
+
+double color_patch_count_calib(cv::Mat _img,
+                               sv_vizbot_color_patch_count_args& info1,
+                               cv::Mat& OverlayImage)
+{
+    info1.last_error.clear();
+    info1.templates_learned = false;
+    info1.total_count = 0;
+    info1.pass = false;
+
+    if (_img.empty())
+    {
+        info1.last_error = "empty image";
+        return -1;
+    }
+
+    cv::Mat bgr = make_bgr(_img);
+    initialise_overlay(bgr, OverlayImage);
+
+    info1.detection_roi = clip_rect(info1.detection_roi, bgr.size());
+    if (info1.detection_roi.width <= 0 || info1.detection_roi.height <= 0)
+    {
+        info1.last_error = "invalid detection area";
+        return -1;
+    }
+
+    /*
+     * A sample that cannot be learned costs that ONE colour, not the whole
+     * feature. Every other colour still trains, and the reason is carried so
+     * the operator can see which one was dropped.
+     */
+    int learned = 0, dropped = 0;
+    std::string firstProblem;
+
+    for (int i = 0; i < info1.active_colors; ++i)
+    {
+        sv_color_patch_def& d = info1.colors[i];
+
+        if (!d.from_sample)
+        {
+            d.valid = true;   // a typed range needs no learning
+            continue;
+        }
+
+        std::string err;
+        if (!learn_from_sample(bgr, d.sample_roi, d, err))
+        {
+            d.valid = false;
+            ++dropped;
+            if (firstProblem.empty())
+                firstProblem = err;
+            continue;
+        }
+        ++learned;
+    }
+
+    for (int i = info1.active_colors; i < MAX_PATCH_COLORS; ++i)
+        info1.colors[i] = sv_color_patch_def();
+
+    info1.templates_learned = true;
+    info1.pass = true;
+
+    cv::rectangle(OverlayImage, info1.detection_roi,
+                  cv::Scalar(0, 165, 255), info1.lt + 1, cv::LINE_AA);
+
+    for (const std::vector<cv::Point>& poly : info1.shields)
+        if (poly.size() >= 3)
+            cv::polylines(OverlayImage,
+                          std::vector<std::vector<cv::Point>>{poly},
+                          true, cv::Scalar(0, 0, 255), info1.lt, cv::LINE_AA);
+
+    for (int i = 0; i < info1.active_colors; ++i)
+    {
+        const sv_color_patch_def& d = info1.colors[i];
+        if (!d.from_sample || d.sample_roi.width <= 0)
+            continue;
+
+        cv::rectangle(OverlayImage, d.sample_roi, patch_color(i),
+                      info1.lt, cv::LINE_AA);
+        cv::putText(OverlayImage, d.name,
+                    cv::Point(d.sample_roi.x,
+                              std::max(20, d.sample_roi.y - 6)),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.55, patch_color(i), 2,
+                    cv::LINE_AA);
+    }
+
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "%d COLOUR(S) READY%s",
+                  learned + (info1.active_colors - learned - dropped),
+                  dropped ? cv::format("  (%d sample(s) unusable)",
+                                       dropped).c_str() : "");
+    cv::putText(OverlayImage, buf, cv::Point(25, 45),
+                cv::FONT_HERSHEY_DUPLEX, 0.7,
+                dropped ? cv::Scalar(0, 200, 255) : cv::Scalar(0, 255, 0),
+                2, cv::LINE_AA);
+
+    if (dropped)
+        info1.last_error = firstProblem;
+
+    return 1;
+}
+
+//============================================================
+// INFERENCE -- find every colour and count its patches
+//============================================================
+
+double color_patch_count_infer(cv::Mat _img,
+                               sv_vizbot_color_patch_count_args& info1,
+                               cv::Mat& OverlayImage)
+{
+    info1.last_error.clear();
+    info1.pass = false;
+    info1.total_count = 0;
+    info1.dominant = -1;
+
+    if (_img.empty())
+    {
+        info1.last_error = "empty image";
+        return -1;
+    }
+
+    if (info1.active_colors <= 0)
+    {
+        info1.last_error = "no colours configured";
+        return -1;
+    }
+
+    cv::Mat bgr = make_bgr(_img);
+    initialise_overlay(bgr, OverlayImage);
+
+    info1.detection_roi = clip_rect(info1.detection_roi, bgr.size());
+    if (info1.detection_roi.width <= 0 || info1.detection_roi.height <= 0)
+    {
+        info1.last_error = "invalid detection area";
+        return -1;
+    }
+
+    const cv::Mat search = build_search_mask(info1, bgr.size());
+
+    cv::Mat hsv;
+    cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
+
+    // Everything outside the search region is excluded once, up front.
+    cv::Mat anyColour = cv::Mat::zeros(bgr.size(), CV_8UC1);
+
+    int best = -1, bestCount = -1;
+    bool identifyOk = true;
+    std::string identifyProblem;
+
+    for (int i = 0; i < info1.active_colors; ++i)
+    {
+        sv_color_patch_def& d = info1.colors[i];
+        d.count = 0;
+
+        if (!d.valid)
+            continue;
+
+        cv::Mat m = mask_for(hsv, d);
+        cv::bitwise_and(m, search, m);
+        cv::bitwise_or(anyColour, m, anyColour);
+
+        const int holeFill  = info1.use_global ? info1.g_holeFill  : d.holeFill;
+        const int patchArea = info1.use_global ? info1.g_patchArea : d.patchArea;
+        const int wantNum   = info1.use_global ? info1.g_identifyNum
+                                               : d.identifyNum;
+
+        fill_small_holes(m, holeFill);
+
+        cv::Mat labels, stats, centroids;
+        const int n = cv::connectedComponentsWithStats(
+            m, labels, stats, centroids, 8, CV_32S);
+
+        for (int k = 1; k < n; ++k)
+        {
+            const int area = stats.at<int>(k, cv::CC_STAT_AREA);
+            if (area < patchArea)
+                continue;
+
+            ++d.count;
+
+            const cv::Rect box(stats.at<int>(k, cv::CC_STAT_LEFT),
+                               stats.at<int>(k, cv::CC_STAT_TOP),
+                               stats.at<int>(k, cv::CC_STAT_WIDTH),
+                               stats.at<int>(k, cv::CC_STAT_HEIGHT));
+
+            cv::rectangle(OverlayImage, box, patch_color(i), info1.lt,
+                          cv::LINE_AA);
+
+            const cv::Point centre(
+                static_cast<int>(std::lround(centroids.at<double>(k, 0))),
+                static_cast<int>(std::lround(centroids.at<double>(k, 1))));
+            cv::drawMarker(OverlayImage, centre, patch_color(i),
+                           cv::MARKER_CROSS, 10, info1.lt);
+
+            /*
+             * The document lists centroid, circumference and the blob's
+             * rotated rectangle among the outputs. This project has no
+             * structured output bus, so they are drawn where the operator can
+             * read them and summarised in the result line.
+             */
+            cv::Mat one = (labels == k);
+            std::vector<std::vector<cv::Point>> cs;
+            cv::findContours(one, cs, cv::RETR_EXTERNAL,
+                             cv::CHAIN_APPROX_SIMPLE);
+            if (!cs.empty())
+            {
+                const cv::RotatedRect rr = cv::minAreaRect(cs[0]);
+                cv::Point2f pts[4];
+                rr.points(pts);
+                for (int e = 0; e < 4; ++e)
+                    cv::line(OverlayImage, pts[e], pts[(e + 1) % 4],
+                             patch_color(i), 1, cv::LINE_AA);
+
+                char t[160];
+                std::snprintf(t, sizeof(t), "%s a%d p%.0f",
+                              d.name.c_str(), area,
+                              cv::arcLength(cs[0], true));
+                cv::putText(OverlayImage, t,
+                            cv::Point(box.x, std::max(14, box.y - 6)),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.45, patch_color(i),
+                            1, cv::LINE_AA);
+            }
+        }
+
+        info1.total_count += d.count;
+
+        if (d.count > bestCount)
+        {
+            bestCount = d.count;
+            best = i;
+        }
+
+        if (wantNum > 0 && d.count != wantNum)
+        {
+            identifyOk = false;
+            if (identifyProblem.empty())
+                identifyProblem = cv::format("%s: %d, expected %d",
+                                             d.name.c_str(), d.count, wantNum);
+        }
+    }
+
+    /*
+     * Colour select revert: count what is NOT any of the configured colours.
+     * The whole search region minus everything matched, judged with the global
+     * blob settings since it belongs to no single colour.
+     */
+    if (info1.revert)
+    {
+        cv::Mat inverted;
+        cv::bitwise_not(anyColour, inverted);
+        cv::bitwise_and(inverted, search, inverted);
+
+        fill_small_holes(inverted, info1.g_holeFill);
+
+        cv::Mat labels, stats, centroids;
+        const int n = cv::connectedComponentsWithStats(
+            inverted, labels, stats, centroids, 8, CV_32S);
+
+        int reverted = 0;
+        for (int k = 1; k < n; ++k)
+        {
+            if (stats.at<int>(k, cv::CC_STAT_AREA) < info1.g_patchArea)
+                continue;
+            ++reverted;
+            cv::rectangle(OverlayImage,
+                          cv::Rect(stats.at<int>(k, cv::CC_STAT_LEFT),
+                                   stats.at<int>(k, cv::CC_STAT_TOP),
+                                   stats.at<int>(k, cv::CC_STAT_WIDTH),
+                                   stats.at<int>(k, cv::CC_STAT_HEIGHT)),
+                          cv::Scalar(255, 255, 255), info1.lt, cv::LINE_AA);
+        }
+
+        info1.total_count = reverted;
+        best = -1;
+    }
+
+    info1.dominant = best;
+
+    // ---- judge -----------------------------------------------------------
+    bool judged = false;
+
+    if (info1.judge_basis == 1 && !info1.revert)
+    {
+        const int want = clamp_int(info1.category, 0,
+                                   std::max(0, info1.active_colors - 1));
+        judged = (info1.dominant == want) && bestCount > 0;
+    }
+    else
+    {
+        judged = true;   // Amount Judge is applied by the caller's Min/Max
+    }
+
+    info1.pass = judged && identifyOk;
+
+    if (!identifyOk && info1.last_error.empty())
+        info1.last_error = "identify number not met - " + identifyProblem;
+
+    // ---- overlay ---------------------------------------------------------
+    cv::rectangle(OverlayImage, info1.detection_roi, cv::Scalar(0, 165, 255),
+                  info1.lt + 1, cv::LINE_AA);
+
+    for (const std::vector<cv::Point>& poly : info1.shields)
+        if (poly.size() >= 3)
+            cv::polylines(OverlayImage,
+                          std::vector<std::vector<cv::Point>>{poly},
+                          true, cv::Scalar(0, 0, 255), info1.lt, cv::LINE_AA);
+
+    std::string summary;
+    for (int i = 0; i < info1.active_colors; ++i)
+    {
+        if (!info1.colors[i].valid)
+            continue;
+        if (!summary.empty())
+            summary += "  ";
+        summary += info1.colors[i].name + ":" +
+                   std::to_string(info1.colors[i].count);
+    }
+    if (info1.revert)
+        summary = "outside configured colours:" +
+                  std::to_string(info1.total_count);
+
+    info1.last_error = info1.last_error.empty() ? std::string() : info1.last_error;
+
+    cv::putText(OverlayImage,
+                cv::format("TOTAL %d   %s", info1.total_count, summary.c_str()),
+                cv::Point(25, 45), cv::FONT_HERSHEY_DUPLEX, 0.6,
+                cv::Scalar(255, 255, 0), 2, cv::LINE_AA);
+
+    if (info1.judge_basis == 1 && !info1.revert)
+        cv::putText(OverlayImage,
+                    cv::format("DOMINANT %s",
+                               info1.dominant >= 0
+                                   ? info1.colors[info1.dominant].name.c_str()
+                                   : "none"),
+                    cv::Point(25, 75), cv::FONT_HERSHEY_DUPLEX, 0.6,
+                    cv::Scalar(255, 255, 0), 2, cv::LINE_AA);
+
+    return info1.total_count;
+}
+
+//============================================================
+// DRAWN AREAS
+//============================================================
+
+static cv::Rect rect_of(const featureShape& sh, const cv::Rect& frame)
+{
+    std::vector<cv::Point> pts;
+    pts.reserve(sh.points.size());
+    for (const cv::Point2f& p : sh.points)
+        pts.push_back(cv::Point(cvRound(p.x), cvRound(p.y)));
+    return cv::boundingRect(pts) & frame;
+}
+
+static cv::Rect read_one_rect(const features* ftri, int slot,
+                              const cv::Rect& frame)
+{
+    if (!ftri)
+        return cv::Rect();
+
+    for (const featureShape& sh : ftri->shapes)
+    {
+        if (sh.slot != slot || sh.points.empty())
+            continue;
+        if (sh.kind != SHAPE_RECT && sh.kind != SHAPE_ROTRECT)
+            continue;
+        const cv::Rect r = rect_of(sh, frame);
+        if (r.width > 0 && r.height > 0)
+            return r;
+    }
+    return cv::Rect();
+}
+
+static int read_rects(const features* ftri, int slot, const cv::Rect& frame,
+                      cv::Rect out[], int maxOut)
+{
+    int n = 0;
+    if (!ftri)
+        return 0;
+
+    for (const featureShape& sh : ftri->shapes)
+    {
+        if (n >= maxOut)
+            break;
+        if (sh.slot != slot || sh.points.empty())
+            continue;
+        if (sh.kind != SHAPE_RECT && sh.kind != SHAPE_ROTRECT)
+            continue;
+        const cv::Rect r = rect_of(sh, frame);
+        if (r.width > 0 && r.height > 0)
+            out[n++] = r;
+    }
+    return n;
+}
+
+static std::vector<std::vector<cv::Point>> read_polygons(
+        const features* ftri, int slot, int maxOut)
+{
+    std::vector<std::vector<cv::Point>> polys;
+    if (!ftri)
+        return polys;
+
+    for (const featureShape& sh : ftri->shapes)
+    {
+        if (static_cast<int>(polys.size()) >= maxOut)
+            break;
+        if (sh.slot != slot || sh.kind != SHAPE_POLYGON)
+            continue;
+        if (sh.points.size() < 3)
+            continue;
+
+        std::vector<cv::Point> p;
+        p.reserve(sh.points.size());
+        for (const cv::Point2f& q : sh.points)
+            p.push_back(cv::Point(cvRound(q.x), cvRound(q.y)));
+        polys.push_back(p);
+    }
+    return polys;
+}
+
+static QString dp(const features* ftri, size_t i)
+{
+    return (ftri && i < ftri->dParam.size()) ? ftri->dParam[i] : QString();
+}
+
+static double cp(const features* ftri, size_t i, double fallback)
+{
+    return (ftri && i < ftri->cParam.size()) ? ftri->cParam[i] : fallback;
+}
+
+static bool bp(const features* ftri, size_t i, bool fallback)
+{
+    return (ftri && i < ftri->bParam.size()) ? (ftri->bParam[i] > 0.5)
+                                             : fallback;
+}
+
+static std::string tp(const features* ftri, size_t i, const std::string& fb)
+{
+    if (ftri && i < ftri->tParam.size() && !ftri->tParam[i].isEmpty())
+        return ftri->tParam[i].toStdString();
+    return fb;
+}
+
+//============================================================
+// CALLER
+//============================================================
+
+double color_patch_count_caller(cv::Mat _img, cv::Rect rt,
+                                common_variables1_args& camera_info1,
+                                cv::Mat& OverlayImage,
+                                features* ftri, bool& decision,
+                                bool is_calib, int frame_idx)
+{
+    (void)rt;
+    (void)camera_info1;
+
+    if (_img.empty() || ftri == nullptr)
+    {
+        decision = false;
+        return -1;
+    }
+
+    sv_vizbot_color_patch_count_archive_struct* slot = nullptr;
+    get_current_program_info(slot, ftri, is_calib, frame_idx);
+    if (!slot)
+    {
+        decision = false;
+        return -1;
+    }
+
+    sv_vizbot_color_patch_count_args& info1 =
+        slot->sv_vizbot_color_patch_count_info1;
+
+    const cv::Rect frame(0, 0, _img.cols, _img.rows);
+
+    // ---- global blob settings, cParam[0..2] ------------------------------
+    info1.g_holeFill    = std::max(0, static_cast<int>(cp(ftri, 0, 0)));
+    info1.g_patchArea   = std::max(0, static_cast<int>(cp(ftri, 1, 200)));
+    info1.g_identifyNum = std::max(0, static_cast<int>(cp(ftri, 2, 0)));
+
+    info1.use_global = bp(ftri, 0, true);
+    info1.revert     = bp(ftri, 1, false);
+
+    const QString basis = dp(ftri, 0);
+    if (!basis.isEmpty())
+        info1.judge_basis =
+            (basis == QLatin1String("Category Judge")) ? 1 : 0;
+
+    const QString cat = dp(ftri, 1);
+    if (cat.startsWith(QLatin1String("Colour ")))
+    {
+        bool okNum = false;
+        const int n = cat.mid(7).toInt(&okNum);
+        if (okNum)
+            info1.category = clamp_int(n, 1, MAX_PATCH_COLORS) - 1;
+    }
+
+    // ---- the drawn areas -------------------------------------------------
+    cv::Rect detection = read_one_rect(ftri, 0, frame);
+    std::vector<std::vector<cv::Point>> shields =
+        read_polygons(ftri, 1, MAX_SHIELD_AREAS);
+
+    cv::Rect samples[MAX_PATCH_COLORS];
+    const int sampleCount =
+        read_rects(ftri, 2, frame, samples, MAX_PATCH_COLORS);
+
+    /*
+     * How many colours are configured: every one that has a sample drawn, plus
+     * every one whose typed range is narrower than "everything". A range left
+     * at its full 0-179/0-255/0-255 default would match the entire image, so
+     * it is treated as unset rather than as a colour.
+     */
+    int configured = sampleCount;
+    for (int i = 0; i < MAX_PATCH_COLORS; ++i)
+    {
+        const bool haveRow = static_cast<int>(ftri->rParamMin.size()) > i &&
+                             static_cast<int>(ftri->rParamMax.size()) > i &&
+                             ftri->rParamMin[i].size() >= 3 &&
+                             ftri->rParamMax[i].size() >= 3;
+        if (!haveRow)
+            continue;
+
+        const bool wideOpen =
+            static_cast<int>(ftri->rParamMin[i][0]) == 0   &&
+            static_cast<int>(ftri->rParamMax[i][0]) == 179 &&
+            static_cast<int>(ftri->rParamMin[i][1]) == 0   &&
+            static_cast<int>(ftri->rParamMax[i][1]) == 255 &&
+            static_cast<int>(ftri->rParamMin[i][2]) == 0   &&
+            static_cast<int>(ftri->rParamMax[i][2]) == 255;
+
+        if (!wideOpen && i + 1 > configured)
+            configured = i + 1;
+    }
+    info1.active_colors = clamp_int(configured, 0, MAX_PATCH_COLORS);
+
+    for (int i = 0; i < MAX_PATCH_COLORS; ++i)
+    {
+        sv_color_patch_def& d = info1.colors[i];
+
+        d.name = tp(ftri, i, "Colour " + std::to_string(i + 1));
+
+        // per-colour blob settings live at cParam[3 + 3i .. 3 + 3i + 2]
+        d.holeFill    = std::max(0, static_cast<int>(cp(ftri, 3 + 3 * i, 0)));
+        d.patchArea   = std::max(0, static_cast<int>(cp(ftri, 4 + 3 * i, 200)));
+        d.identifyNum = std::max(0, static_cast<int>(cp(ftri, 5 + 3 * i, 0)));
+
+        if (i < sampleCount)
+        {
+            d.from_sample = true;
+            d.sample_roi  = samples[i];
+        }
+        else
+        {
+            d.from_sample = false;
+
+            if (static_cast<int>(ftri->rParamMin.size()) > i &&
+                ftri->rParamMin[i].size() >= 3 &&
+                ftri->rParamMax[i].size() >= 3)
+            {
+                d.hLow  = clamp_int((int)ftri->rParamMin[i][0], 0, 179);
+                d.hHigh = clamp_int((int)ftri->rParamMax[i][0], 0, 179);
+                d.sLow  = clamp_int((int)ftri->rParamMin[i][1], 0, 255);
+                d.sHigh = clamp_int((int)ftri->rParamMax[i][1], 0, 255);
+                d.vLow  = clamp_int((int)ftri->rParamMin[i][2], 0, 255);
+                d.vHigh = clamp_int((int)ftri->rParamMax[i][2], 0, 255);
+                d.valid = (i < info1.active_colors);
+            }
+        }
+    }
+
+    initialise_overlay(_img, OverlayImage);
+
+    if (detection.width <= 0 || detection.height <= 0)
+    {
+        info1.last_error = "Select the detection area first";
+        cv::putText(OverlayImage, info1.last_error, cv::Point(25, 45),
+                    cv::FONT_HERSHEY_DUPLEX, 0.65, cv::Scalar(0, 0, 255), 2,
+                    cv::LINE_AA);
+        ftri->result = QStringLiteral("Select the detection area first");
+        set_mparams(0, false, ftri, decision);
+        return 1;
+    }
+
+    if (info1.active_colors <= 0)
+    {
+        info1.last_error = "No colours configured - draw a colour sample or "
+                           "type an H,S,V range";
+        cv::rectangle(OverlayImage, detection, cv::Scalar(0, 165, 255),
+                      info1.lt + 1, cv::LINE_AA);
+        cv::putText(OverlayImage, info1.last_error, cv::Point(25, 45),
+                    cv::FONT_HERSHEY_DUPLEX, 0.6, cv::Scalar(0, 0, 255), 2,
+                    cv::LINE_AA);
+        ftri->result = QStringLiteral("No colours configured");
+        set_mparams(0, false, ftri, decision);
+        return 1;
+    }
+
+    double out = -1;
+
+    if (is_calib)
+    {
+        info1.detection_roi = detection;
+        info1.shields = shields;
+        out = color_patch_count_calib(_img, info1, OverlayImage);
+    }
+    else
+    {
+        const int camIdx =
+            clamp_int(ftri->cam_id - 1, 0, NoOfCamera_for_subprogram - 1);
+        const sv_vizbot_color_patch_count_args& taught =
+            sv_vizbot_color_patch_count_calib_archive_arr[camIdx]
+                .sv_vizbot_color_patch_count_info1;
+
+        /*
+         * A colour learned from a sample takes its range from calibration. A
+         * colour typed as a range is already set above and needs nothing.
+         */
+        for (int i = 0; i < info1.active_colors; ++i)
+        {
+            if (!info1.colors[i].from_sample)
+                continue;
+
+            if (i < MAX_PATCH_COLORS && taught.colors[i].valid &&
+                taught.colors[i].from_sample)
+            {
+                info1.colors[i].hLow  = taught.colors[i].hLow;
+                info1.colors[i].hHigh = taught.colors[i].hHigh;
+                info1.colors[i].sLow  = taught.colors[i].sLow;
+                info1.colors[i].sHigh = taught.colors[i].sHigh;
+                info1.colors[i].vLow  = taught.colors[i].vLow;
+                info1.colors[i].vHigh = taught.colors[i].vHigh;
+                info1.colors[i].valid = true;
+            }
+            else
+            {
+                info1.colors[i].valid = false;
+            }
+        }
+
+        info1.detection_roi = detection;
+        info1.shields = shields;
+
+        // ---- fixture -----------------------------------------------------
+        if (ftri->use_fixture)
+        {
+            if (!ftri->fixture_found)
+            {
+                if (fixture_binding::boundFixtureExists(ftri))
+                {
+                    cv::putText(OverlayImage,
+                                "Fixture not located - nothing counted",
+                                cv::Point(25, 45), cv::FONT_HERSHEY_DUPLEX,
+                                0.65, cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+                    ftri->result = QStringLiteral(
+                        "Fixture not located - not measured");
+                    set_mparams(0, false, ftri, decision);
+                    return 1;
+                }
+            }
+            else
+            {
+                const FixtureTransform t = fixture_binding::transformOf(ftri);
+
+                const cv::Rect moved =
+                    FixtureLocator::transformRect(t, info1.detection_roi)
+                        .boundingRect() & frame;
+                if (moved.width > 0 && moved.height > 0)
+                    info1.detection_roi = moved;
+
+                // The shields move with the part too, or they would mask the
+                // wrong part of it.
+                for (std::vector<cv::Point>& poly : info1.shields)
+                    for (cv::Point& p : poly)
+                    {
+                        const cv::Point2f m = FixtureLocator::transformPoint(
+                            t, cv::Point2f((float)p.x, (float)p.y));
+                        p = cv::Point(cvRound(m.x), cvRound(m.y));
+                    }
+            }
+        }
+
+        out = color_patch_count_infer(_img, info1, OverlayImage);
+    }
+
+    if (out < 0)
+    {
+        if (!info1.last_error.empty())
+            cv::putText(OverlayImage,
+                        "COLOUR PATCH COUNT: " + info1.last_error,
+                        cv::Point(25, 115), cv::FONT_HERSHEY_DUPLEX, 0.6,
+                        cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+        ftri->result = QString::fromStdString(info1.last_error);
+        set_mparams(0, false, ftri, decision);
+        return 1;
+    }
+
+    if (is_calib)
+    {
+        ftri->result = info1.last_error.empty()
+            ? QStringLiteral("Colours ready")
+            : QString::fromStdString(info1.last_error);
+        set_mparams(0, true, ftri, decision);
+        return 1;
+    }
+
+    /*
+     * Amount Judge is the feature's own Min/Max on the total, exactly as the
+     * document describes. Category Judge and the identify numbers have already
+     * been applied inside infer, and both must hold.
+     */
+    const bool amountOk =
+        info1.total_count >= static_cast<int>(ftri->min) &&
+        info1.total_count <= static_cast<int>(ftri->max);
+
+    const bool pass = info1.pass && (info1.judge_basis == 0 ? amountOk : true);
+
+    std::string note;
+    for (int i = 0; i < info1.active_colors; ++i)
+        if (info1.colors[i].valid)
+            note += (note.empty() ? "" : ", ") + info1.colors[i].name + ":" +
+                    std::to_string(info1.colors[i].count);
+    if (!info1.last_error.empty())
+        note += "  [" + info1.last_error + "]";
+
+    ftri->result = QString::fromStdString(note);
+
+    cv::putText(OverlayImage, pass ? "OK" : "NG", cv::Point(25, 105),
+                cv::FONT_HERSHEY_DUPLEX, 0.9,
+                pass ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255), 3,
+                cv::LINE_AA);
+
+    set_mparams(info1.total_count, pass, ftri, decision);
+    return 1;
+}
+
+} // namespace ns_sv_vizbot_color_patch_count

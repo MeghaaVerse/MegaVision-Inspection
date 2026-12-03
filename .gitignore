@@ -1,0 +1,7 @@
+build/
+*.pro.user
+*.o
+dist/
+install.log
+open_in_qtcreator.sh
+aqtinstall.log

@@ -1,0 +1,1715 @@
+#include "sv_vizbot_color_measurement.h"
+
+#include "vision/FixtureBinding.h"
+#include "vision/FixtureLocator.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+
+sv_vizbot_color_measurement_archive_struct
+    sv_vizbot_color_measurement_calib_archive_arr[
+        NoOfCamera_for_subprogram];
+
+
+sv_vizbot_color_measurement_archive_struct
+    sv_vizbot_color_measurement_infer_archive_arr[
+        NoOfParts_for_subprogram];
+
+
+
+namespace ns_sv_vizbot_color_measurement
+{
+
+
+std::string xmlSnippet;
+
+
+
+enum ftri_mode
+{
+    OUTPUT_MM = 1,
+
+    OUTPUT_PIX = 2,
+
+    OUTPUT_TRUE_FALSE = 3
+};
+
+
+
+//============================================================
+// HELPERS
+//============================================================
+
+static inline int clamp_int(
+        int value,
+        int low,
+        int high)
+{
+    return std::max(
+        low,
+        std::min(
+            value,
+            high));
+}
+
+
+
+//------------------------------------------------------------
+// Convert image to BGR
+//------------------------------------------------------------
+
+static cv::Mat make_bgr(
+        const cv::Mat& image)
+{
+    if (image.empty())
+    {
+        return cv::Mat();
+    }
+
+
+    if (image.channels() == 3)
+    {
+        return image.clone();
+    }
+
+
+    cv::Mat bgr;
+
+
+    cv::cvtColor(
+        image,
+        bgr,
+        cv::COLOR_GRAY2BGR);
+
+
+    return bgr;
+}
+
+
+
+//------------------------------------------------------------
+// Overlay initialization
+//------------------------------------------------------------
+
+static void initialise_overlay(
+        const cv::Mat& image,
+        cv::Mat& overlay)
+{
+    if (image.empty())
+    {
+        return;
+    }
+
+
+    if (overlay.empty() ||
+        overlay.size() != image.size())
+    {
+        if (image.channels() == 1)
+        {
+            cv::cvtColor(
+                image,
+                overlay,
+                cv::COLOR_GRAY2BGR);
+        }
+        else
+        {
+            overlay =
+                image.clone();
+        }
+
+
+        return;
+    }
+
+
+    if (overlay.channels() == 1)
+    {
+        cv::cvtColor(
+            overlay,
+            overlay,
+            cv::COLOR_GRAY2BGR);
+    }
+}
+
+
+
+//============================================================
+// BGR TO HSI
+//============================================================
+//
+// H = 0..360
+// S = 0..1
+// I = 0..1
+//
+//============================================================
+
+static void BGR2HSI(
+        const cv::Mat& bgr,
+        cv::Mat& hsi)
+{
+    hsi =
+        cv::Mat::zeros(
+            bgr.size(),
+            CV_32FC3);
+
+
+    for (int y = 0;
+         y < bgr.rows;
+         ++y)
+    {
+        const cv::Vec3b* src =
+            bgr.ptr<cv::Vec3b>(y);
+
+
+        cv::Vec3f* dst =
+            hsi.ptr<cv::Vec3f>(y);
+
+
+        for (int x = 0;
+             x < bgr.cols;
+             ++x)
+        {
+            const float B =
+                src[x][0] /
+                255.0f;
+
+
+            const float G =
+                src[x][1] /
+                255.0f;
+
+
+            const float R =
+                src[x][2] /
+                255.0f;
+
+
+
+            //------------------------------------------------
+            // Intensity
+            //------------------------------------------------
+
+            const float I =
+                (R + G + B) /
+                3.0f;
+
+
+
+            //------------------------------------------------
+            // Saturation
+            //------------------------------------------------
+
+            const float minRGB =
+                std::min(
+                    R,
+                    std::min(
+                        G,
+                        B));
+
+
+            float S =
+                0.0f;
+
+
+            if (I > 1e-8f)
+            {
+                S =
+                    1.0f -
+                    (minRGB / I);
+            }
+
+
+
+            //------------------------------------------------
+            // Hue
+            //------------------------------------------------
+
+            const float numerator =
+                0.5f *
+                (
+                    (R - G) +
+                    (R - B)
+                );
+
+
+            const float denominatorTerm =
+                (R - G) *
+                (R - G) +
+                (R - B) *
+                (G - B);
+
+
+            float H =
+                0.0f;
+
+
+            if (denominatorTerm >
+                1e-12f)
+            {
+                const float denominator =
+                    std::sqrt(
+                        denominatorTerm);
+
+
+                float cosineValue =
+                    numerator /
+                    denominator;
+
+
+                cosineValue =
+                    std::max(
+                        -1.0f,
+                        std::min(
+                            1.0f,
+                            cosineValue));
+
+
+                H =
+                    std::acos(
+                        cosineValue);
+
+
+                if (B > G)
+                {
+                    H =
+                        static_cast<float>(
+                            2.0 *
+                            CV_PI)
+                        -
+                        H;
+                }
+
+
+                H =
+                    H *
+                    180.0f /
+                    static_cast<float>(
+                        CV_PI);
+            }
+
+
+
+            dst[x][0] =
+                H;
+
+
+            dst[x][1] =
+                S;
+
+
+            dst[x][2] =
+                I;
+        }
+    }
+}
+
+
+
+//============================================================
+// CHANNEL NAME
+//============================================================
+
+static std::string get_channel_name(
+        int color_space,
+        int channel)
+{
+    color_space =
+        clamp_int(
+            color_space,
+            0,
+            2);
+
+
+    channel =
+        clamp_int(
+            channel,
+            0,
+            2);
+
+
+
+    //--------------------------------------------------------
+    // RGB
+    //--------------------------------------------------------
+
+    if (color_space == 0)
+    {
+        static const char* names[] =
+        {
+            "R",
+            "G",
+            "B"
+        };
+
+
+        return
+            names[channel];
+    }
+
+
+
+    //--------------------------------------------------------
+    // HSV
+    //--------------------------------------------------------
+
+    if (color_space == 1)
+    {
+        static const char* names[] =
+        {
+            "H",
+            "S",
+            "V"
+        };
+
+
+        return
+            names[channel];
+    }
+
+
+
+    //--------------------------------------------------------
+    // HSI
+    //--------------------------------------------------------
+
+    static const char* names[] =
+    {
+        "H",
+        "S",
+        "I"
+    };
+
+
+    return
+        names[channel];
+}
+
+
+
+//============================================================
+// STATISTIC NAME
+//============================================================
+
+static std::string get_statistic_name(
+        int statistic)
+{
+    switch (
+        clamp_int(
+            statistic,
+            0,
+            3))
+    {
+        case 0:
+        {
+            return "Mean";
+        }
+
+
+        case 1:
+        {
+            return "SD";
+        }
+
+
+        case 2:
+        {
+            return "Min";
+        }
+
+
+        default:
+        {
+            return "Max";
+        }
+    }
+}
+
+
+
+//============================================================
+// FTRI OUTPUT
+//============================================================
+
+static int set_ftri_mparams_as_true_false(
+        double output_val,
+        features* ftri,
+        bool& decision,
+        bool is_calib)
+{
+    (void)is_calib;
+
+
+    //--------------------------------------------------------
+    // Avoid mParam vector crash
+    //--------------------------------------------------------
+
+    while (ftri->mParam.size() < 2)
+    {
+        ftri->mParam.push_back(
+            0.0);
+    }
+
+
+
+    ftri->mParam[0] =
+        output_val;
+
+
+    ftri->mParam[1] =
+        output_val;
+
+
+
+    if (output_val <= 0)
+    {
+        ftri->decision =
+            false;
+
+
+        decision =
+            false;
+
+
+        ftri->defectCount++;
+    }
+
+    else
+    {
+        ftri->decision =
+            true;
+    }
+
+
+
+    return 1;
+}
+
+
+
+static int set_ftri_mparams(
+        double output_val,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int mode)
+{
+    (void)mode;
+
+
+    return
+        set_ftri_mparams_as_true_false(
+            output_val,
+            ftri,
+            decision,
+            is_calib);
+}
+
+
+
+//============================================================
+// GET CURRENT ARCHIVE
+//============================================================
+
+static void get_current_program_info(
+        sv_vizbot_color_measurement_archive_struct*&
+            info1_out,
+        features* ftri,
+        bool is_calib,
+        int frame_idx)
+{
+    //--------------------------------------------------------
+    // Calibration
+    //--------------------------------------------------------
+
+    if (is_calib)
+    {
+        const int idx =
+            clamp_int(
+                ftri->cam_id - 1,
+                0,
+                NoOfCamera_for_subprogram - 1);
+
+
+        info1_out =
+            &sv_vizbot_color_measurement_calib_archive_arr[
+                idx];
+    }
+
+
+    //--------------------------------------------------------
+    // Inference
+    //--------------------------------------------------------
+
+    else
+    {
+        const int idx =
+            clamp_int(
+                frame_idx,
+                0,
+                NoOfParts_for_subprogram - 1);
+
+
+        info1_out =
+            &sv_vizbot_color_measurement_infer_archive_arr[
+                idx];
+    }
+}
+
+
+
+//============================================================
+// DETECTION AREA
+//============================================================
+//
+// The donor read ftri->ToolROIsIn[0]. This project has no such member, so the
+// detection area is the feature's own drawn rectangle -- slot 0 of the shape
+// list, the same way sv_vizbot_spot_existance solved it.
+//
+// Unlike ToolROIsIn, shapes are saved with the program and are present in BOTH
+// modes, so run mode reads the rectangle directly instead of depending on a
+// calibration pass having run first. That matters after a restart: the
+// calibration archive lives in memory only, so a run-mode-only hand-off would
+// measure nothing until an operator opened the feature again.
+//
+//============================================================
+
+static cv::Rect readDetectionArea(
+        const features* ftri,
+        const cv::Rect& frame)
+{
+    if (ftri == nullptr)
+    {
+        return cv::Rect();
+    }
+
+
+    for (const featureShape& sh : ftri->shapes)
+    {
+        if (sh.slot != 0 ||
+            sh.points.empty())
+        {
+            continue;
+        }
+
+
+        if (sh.kind != SHAPE_RECT &&
+            sh.kind != SHAPE_ROTRECT)
+        {
+            continue;
+        }
+
+
+        std::vector<cv::Point> pts;
+
+
+        pts.reserve(
+            sh.points.size());
+
+
+        for (const cv::Point2f& p : sh.points)
+        {
+            pts.push_back(
+                cv::Point(
+                    cvRound(p.x),
+                    cvRound(p.y)));
+        }
+
+
+        const cv::Rect r =
+            cv::boundingRect(pts) &
+            frame;
+
+
+        if (r.width > 0 &&
+            r.height > 0)
+        {
+            // Maximum one area, as the donor enforced.
+            return r;
+        }
+    }
+
+
+    return cv::Rect();
+}
+
+
+
+/*
+ * One dropdown's selected text, or an empty string. A dropdown stores the
+ * chosen TEXT here, not an index; empty means a program saved before the
+ * control existed, for which the struct's own default is right.
+ */
+static QString dp(
+        const features* ftri,
+        size_t index)
+{
+    return (ftri && index < ftri->dParam.size())
+               ? ftri->dParam[index]
+               : QString();
+}
+
+
+
+//============================================================
+// COLOR MEASUREMENT
+//============================================================
+
+double color_measurement(
+        cv::Mat _img,
+        cv::Rect rt,
+        sv_vizbot_color_measurement_args& info1,
+        cv::Mat& OverlayImage)
+{
+    //--------------------------------------------------------
+    // IMPORTANT
+    //
+    // rt is intentionally ignored.
+    //
+    // Detection ROI comes ONLY from:
+    //
+    // info1.detection_roi
+    //--------------------------------------------------------
+
+    (void)rt;
+
+
+
+    info1.last_error.clear();
+
+
+    info1.pass =
+        false;
+
+
+    info1.measured_value =
+        0.0;
+
+
+
+    if (_img.empty())
+    {
+        info1.last_error =
+            "empty image";
+
+
+        return -1;
+    }
+
+
+
+    //--------------------------------------------------------
+    // Make BGR
+    //--------------------------------------------------------
+
+    cv::Mat bgr =
+        make_bgr(
+            _img);
+
+
+
+    initialise_overlay(
+        bgr,
+        OverlayImage);
+
+
+
+    //--------------------------------------------------------
+    // Image boundary
+    //--------------------------------------------------------
+
+    const cv::Rect fullRt(
+        0,
+        0,
+        bgr.cols,
+        bgr.rows);
+
+
+
+    //--------------------------------------------------------
+    // Clip ONLY Detection ROI
+    //--------------------------------------------------------
+
+    info1.detection_roi =
+        info1.detection_roi &
+        fullRt;
+
+
+
+    //--------------------------------------------------------
+    // IMPORTANT
+    //
+    // No full-image fallback.
+    //--------------------------------------------------------
+
+    if (info1.detection_roi.width <= 0 ||
+        info1.detection_roi.height <= 0)
+    {
+        info1.last_error =
+            "invalid detection ROI";
+
+
+        return -1;
+    }
+
+
+
+    //--------------------------------------------------------
+    // Crop detection ROI
+    //--------------------------------------------------------
+
+    cv::Mat roi =
+        bgr(
+            info1.detection_roi)
+            .clone();
+
+
+
+    //--------------------------------------------------------
+    // Prepare color-space conversion
+    //--------------------------------------------------------
+
+    cv::Mat converted;
+
+
+    cv::Mat channels[3];
+
+
+
+    info1.color_space =
+        clamp_int(
+            info1.color_space,
+            0,
+            2);
+
+
+
+    //========================================================
+    // RGB
+    //========================================================
+
+    if (info1.color_space == 0)
+    {
+        cv::cvtColor(
+            roi,
+            converted,
+            cv::COLOR_BGR2RGB);
+    }
+
+
+
+    //========================================================
+    // HSV
+    //========================================================
+
+    else if (info1.color_space == 1)
+    {
+        cv::cvtColor(
+            roi,
+            converted,
+            cv::COLOR_BGR2HSV);
+    }
+
+
+
+    //========================================================
+    // HSI
+    //========================================================
+
+    else
+    {
+        BGR2HSI(
+            roi,
+            converted);
+    }
+
+
+
+    //--------------------------------------------------------
+    // Split into 3 channels
+    //--------------------------------------------------------
+
+    cv::split(
+        converted,
+        channels);
+
+
+
+    //========================================================
+    // CALCULATE STATISTICS FOR ALL CHANNELS
+    //========================================================
+
+    for (int ch = 0;
+         ch < 3;
+         ++ch)
+    {
+        //----------------------------------------------------
+        // Mean + SD
+        //----------------------------------------------------
+
+        cv::Scalar meanValue;
+
+
+        cv::Scalar sdValue;
+
+
+
+        cv::meanStdDev(
+            channels[ch],
+            meanValue,
+            sdValue);
+
+
+
+        info1.channel_mean[ch] =
+            meanValue[0];
+
+
+        info1.channel_sd[ch] =
+            sdValue[0];
+
+
+
+        //----------------------------------------------------
+        // Min + Max
+        //----------------------------------------------------
+
+        double minValue =
+            0.0;
+
+
+        double maxValue =
+            0.0;
+
+
+
+        cv::minMaxLoc(
+            channels[ch],
+            &minValue,
+            &maxValue);
+
+
+
+        info1.channel_min[ch] =
+            minValue;
+
+
+        info1.channel_max[ch] =
+            maxValue;
+    }
+
+
+
+    //========================================================
+    // SELECT CHANNEL
+    //========================================================
+
+    info1.channel =
+        clamp_int(
+            info1.channel,
+            0,
+            2);
+
+
+
+    //========================================================
+    // SELECT STATISTIC
+    //========================================================
+
+    info1.statistic =
+        clamp_int(
+            info1.statistic,
+            0,
+            3);
+
+
+
+    //--------------------------------------------------------
+    // Mean
+    //--------------------------------------------------------
+
+    if (info1.statistic == 0)
+    {
+        info1.measured_value =
+            info1.channel_mean[
+                info1.channel];
+    }
+
+
+
+    //--------------------------------------------------------
+    // Standard deviation
+    //--------------------------------------------------------
+
+    else if (info1.statistic == 1)
+    {
+        info1.measured_value =
+            info1.channel_sd[
+                info1.channel];
+    }
+
+
+
+    //--------------------------------------------------------
+    // Minimum
+    //--------------------------------------------------------
+
+    else if (info1.statistic == 2)
+    {
+        info1.measured_value =
+            info1.channel_min[
+                info1.channel];
+    }
+
+
+
+    //--------------------------------------------------------
+    // Maximum
+    //--------------------------------------------------------
+
+    else
+    {
+        info1.measured_value =
+            info1.channel_max[
+                info1.channel];
+    }
+
+
+
+    //========================================================
+    // RANGE
+    //========================================================
+
+    double low =
+        info1.min_value;
+
+
+    double high =
+        info1.max_value;
+
+
+
+    //--------------------------------------------------------
+    // If accidentally reversed, correct it
+    //--------------------------------------------------------
+
+    if (high < low)
+    {
+        std::swap(
+            low,
+            high);
+    }
+
+
+
+    //--------------------------------------------------------
+    // Is measurement inside range?
+    //--------------------------------------------------------
+
+    const bool insideRange =
+        info1.measured_value >= low &&
+        info1.measured_value <= high;
+
+
+
+    //========================================================
+    // JUDGE TYPE
+    //========================================================
+
+    info1.judge_type =
+        clamp_int(
+            info1.judge_type,
+            0,
+            1);
+
+
+
+    //--------------------------------------------------------
+    // Inside Range = OK
+    //--------------------------------------------------------
+
+    if (info1.judge_type == 0)
+    {
+        info1.pass =
+            insideRange;
+    }
+
+
+    //--------------------------------------------------------
+    // Outside Range = OK
+    //--------------------------------------------------------
+
+    else
+    {
+        info1.pass =
+            !insideRange;
+    }
+
+
+
+    //========================================================
+    // OVERLAY
+    //========================================================
+
+
+    //--------------------------------------------------------
+    // Detection ROI rectangle
+    //--------------------------------------------------------
+
+    cv::rectangle(
+        OverlayImage,
+        info1.detection_roi,
+        cv::Scalar(
+            0,
+            165,
+            255),
+        info1.lt,
+        cv::LINE_AA);
+
+
+
+    //--------------------------------------------------------
+    // Detection ROI label
+    //--------------------------------------------------------
+
+    cv::putText(
+        OverlayImage,
+        "DETECTION ROI",
+        cv::Point(
+            info1.detection_roi.x,
+            std::max(
+                25,
+                info1.detection_roi.y + 25)),
+        cv::FONT_HERSHEY_SIMPLEX,
+        0.65,
+        cv::Scalar(
+            0,
+            165,
+            255),
+        2,
+        cv::LINE_AA);
+
+
+
+    //--------------------------------------------------------
+    // Result color
+    //--------------------------------------------------------
+
+    const cv::Scalar resultColor =
+        info1.pass
+            ? cv::Scalar(
+                  0,
+                  255,
+                  0)
+            : cv::Scalar(
+                  0,
+                  0,
+                  255);
+
+
+
+    //--------------------------------------------------------
+    // OK / NG
+    //--------------------------------------------------------
+
+    cv::putText(
+        OverlayImage,
+        info1.pass
+            ? "OK"
+            : "NG",
+        cv::Point(
+            25,
+            40),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.9,
+        resultColor,
+        3,
+        cv::LINE_AA);
+
+
+
+    //--------------------------------------------------------
+    // Selected measurement
+    //--------------------------------------------------------
+
+    char measurementText[160];
+
+
+    std::snprintf(
+        measurementText,
+        sizeof(measurementText),
+        "%s %s: %.3f",
+        get_channel_name(
+            info1.color_space,
+            info1.channel)
+            .c_str(),
+        get_statistic_name(
+            info1.statistic)
+            .c_str(),
+        info1.measured_value);
+
+
+
+    cv::putText(
+        OverlayImage,
+        measurementText,
+        cv::Point(
+            25,
+            80),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.7,
+        resultColor,
+        2,
+        cv::LINE_AA);
+
+
+
+    //--------------------------------------------------------
+    // Range display
+    //--------------------------------------------------------
+
+    char rangeText[160];
+
+
+    std::snprintf(
+        rangeText,
+        sizeof(rangeText),
+        "Range: %.3f - %.3f",
+        low,
+        high);
+
+
+
+    cv::putText(
+        OverlayImage,
+        rangeText,
+        cv::Point(
+            25,
+            115),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.65,
+        resultColor,
+        2,
+        cv::LINE_AA);
+
+
+
+    //========================================================
+    // DISPLAY ALL CHANNEL STATISTICS
+    //========================================================
+
+    if (info1.display)
+    {
+        int y =
+            150;
+
+
+        for (int ch = 0;
+             ch < 3;
+             ++ch)
+        {
+            char statText[220];
+
+
+            std::snprintf(
+                statText,
+                sizeof(statText),
+                "%s Mean:%.2f SD:%.2f Min:%.2f Max:%.2f",
+                get_channel_name(
+                    info1.color_space,
+                    ch)
+                    .c_str(),
+                info1.channel_mean[ch],
+                info1.channel_sd[ch],
+                info1.channel_min[ch],
+                info1.channel_max[ch]);
+
+
+
+            cv::putText(
+                OverlayImage,
+                statText,
+                cv::Point(
+                    25,
+                    y),
+                cv::FONT_HERSHEY_SIMPLEX,
+                0.55,
+                resultColor,
+                2,
+                cv::LINE_AA);
+
+
+
+            y +=
+                30;
+        }
+    }
+
+
+
+    //--------------------------------------------------------
+    // Final output
+    //--------------------------------------------------------
+
+    return
+        info1.pass
+            ? 1
+            : -1;
+}
+
+
+
+//============================================================
+// CALLER
+//============================================================
+
+double color_measurement_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx)
+{
+    //--------------------------------------------------------
+    // rt is intentionally ignored.
+    //--------------------------------------------------------
+
+    (void)rt;
+
+
+    (void)camera_info1;
+
+
+
+    if (_img.empty() ||
+        ftri == nullptr)
+    {
+        decision =
+            false;
+
+
+        return -1;
+    }
+
+
+
+    //--------------------------------------------------------
+    // Get archive
+    //--------------------------------------------------------
+
+    sv_vizbot_color_measurement_archive_struct*
+        program_info1_ptr =
+            nullptr;
+
+
+
+    get_current_program_info(
+        program_info1_ptr,
+        ftri,
+        is_calib,
+        frame_idx);
+
+
+
+    if (program_info1_ptr ==
+        nullptr)
+    {
+        decision =
+            false;
+
+
+        return -1;
+    }
+
+
+
+    sv_vizbot_color_measurement_args&
+        info1 =
+            program_info1_ptr->
+                sv_vizbot_color_measurement_info1;
+
+
+
+    //========================================================
+    // READ USER PARAMETERS
+    //========================================================
+
+
+    //--------------------------------------------------------
+    // The accepted range.
+    //
+    // The donor had these as two separate sliders, cParam[0] and cParam[1].
+    // They are one two-handle range control now -- the way the reference
+    // software presents a colour range -- so they arrive as one range row.
+    // The same two numbers reach the same two fields.
+    //--------------------------------------------------------
+
+    if (ftri->rParamMin.size() > 0 &&
+        ftri->rParamMax.size() > 0 &&
+        ftri->rParamMin[0].size() > 0 &&
+        ftri->rParamMax[0].size() > 0)
+    {
+        info1.min_value =
+            ftri->rParamMin[0][0];
+
+
+        info1.max_value =
+            ftri->rParamMax[0][0];
+    }
+
+
+
+    //--------------------------------------------------------
+    // cParam[0] = Line Thickness
+    //
+    // The donor read this from cParam[2], behind the two range sliders that
+    // have moved to the range control above.
+    //--------------------------------------------------------
+
+    if (ftri->cParam.size() > 0)
+    {
+        info1.lt =
+            std::max(
+                1,
+                static_cast<int>(
+                    ftri->cParam[0]));
+    }
+
+
+
+    /*
+     * The four dropdowns. The donor cast dParam straight to an int; here a
+     * dropdown holds the chosen text, so each is matched against the choices
+     * the xmlSnippet declares and turned into the donor's number.
+     */
+
+
+    //--------------------------------------------------------
+    // dParam[0] = Color Space
+    //--------------------------------------------------------
+
+    const QString space =
+        dp(ftri, 0);
+
+
+    if (!space.isEmpty())
+    {
+        info1.color_space =
+            (space == QLatin1String("RGB")) ? 0
+          : (space == QLatin1String("HSI")) ? 2
+                                            : 1;
+    }
+
+
+
+    //--------------------------------------------------------
+    // dParam[1] = Statistic
+    //--------------------------------------------------------
+
+    const QString stat =
+        dp(ftri, 1);
+
+
+    if (!stat.isEmpty())
+    {
+        info1.statistic =
+            (stat == QLatin1String("Standard Deviation")) ? 1
+          : (stat == QLatin1String("Minimum"))            ? 2
+          : (stat == QLatin1String("Maximum"))            ? 3
+                                                          : 0;
+    }
+
+
+
+    //--------------------------------------------------------
+    // dParam[2] = Channel
+    //--------------------------------------------------------
+
+    const QString chan =
+        dp(ftri, 2);
+
+
+    if (!chan.isEmpty())
+    {
+        info1.channel =
+            (chan == QLatin1String("Channel2")) ? 1
+          : (chan == QLatin1String("Channel3")) ? 2
+                                                : 0;
+    }
+
+
+
+    //--------------------------------------------------------
+    // dParam[3] = Judge Type
+    //--------------------------------------------------------
+
+    const QString judge =
+        dp(ftri, 3);
+
+
+    if (!judge.isEmpty())
+    {
+        info1.judge_type =
+            (judge == QLatin1String("Outside Range")) ? 1
+                                                      : 0;
+    }
+
+
+
+    //--------------------------------------------------------
+    // Setup overlay
+    //--------------------------------------------------------
+
+    initialise_overlay(
+        _img,
+        OverlayImage);
+
+
+
+    double output_val =
+        -1;
+
+
+
+    const cv::Rect frame(
+        0,
+        0,
+        _img.cols,
+        _img.rows);
+
+
+
+    //========================================================
+    // DETECTION AREA
+    //
+    // The drawn rectangle, which is saved with the program and so is present
+    // in both modes. If none is drawn, run mode falls back to whatever
+    // calibration last stored, which is the donor's hand-off.
+    //========================================================
+
+    cv::Rect area =
+        readDetectionArea(
+            ftri,
+            frame);
+
+
+
+    if (area.width <= 0 ||
+        area.height <= 0)
+    {
+        if (!is_calib)
+        {
+            const int camIdx =
+                clamp_int(
+                    ftri->cam_id - 1,
+                    0,
+                    NoOfCamera_for_subprogram - 1);
+
+
+            area =
+                sv_vizbot_color_measurement_calib_archive_arr[
+                    camIdx]
+                    .sv_vizbot_color_measurement_info1
+                    .detection_roi &
+                frame;
+        }
+    }
+
+
+
+    if (area.width <= 0 ||
+        area.height <= 0)
+    {
+        info1.detection_roi =
+            cv::Rect();
+
+
+        info1.last_error =
+            "Select Detection ROI";
+
+
+        cv::putText(
+            OverlayImage,
+            info1.last_error,
+            cv::Point(
+                25,
+                45),
+            cv::FONT_HERSHEY_DUPLEX,
+            0.7,
+            cv::Scalar(
+                0,
+                0,
+                255),
+            2,
+            cv::LINE_AA);
+
+
+
+        ftri->result =
+            QStringLiteral(
+                "Select Detection ROI");
+
+
+
+        set_ftri_mparams(
+            -1,
+            ftri,
+            decision,
+            is_calib,
+            OUTPUT_TRUE_FALSE);
+
+
+
+        return 1;
+    }
+
+
+
+    //========================================================
+    // FIXTURE
+    //
+    // The area is stored where the operator drew it. With the fixture panel
+    // off it is used exactly as drawn, which is what keeps the measurement in
+    // one place when the part does not move. With it on, the drawn rectangle
+    // is carried through the transform the fixture pass published.
+    //========================================================
+
+    if (!is_calib &&
+        ftri->use_fixture)
+    {
+        if (!ftri->fixture_found)
+        {
+            if (fixture_binding::boundFixtureExists(ftri))
+            {
+                /*
+                 * The part was looked for and not found. Measuring at the
+                 * taught position would report the colour of whatever happens
+                 * to be there as the part's. No defectCount here: the fixture
+                 * feature has already counted the miss.
+                 */
+                cv::putText(
+                    OverlayImage,
+                    "Fixture not located - colour not measured",
+                    cv::Point(
+                        25,
+                        45),
+                    cv::FONT_HERSHEY_DUPLEX,
+                    0.7,
+                    cv::Scalar(
+                        0,
+                        0,
+                        255),
+                    2,
+                    cv::LINE_AA);
+
+
+                ftri->result =
+                    QStringLiteral(
+                        "Fixture not located - not measured");
+
+
+                set_ftri_mparams(
+                    -1,
+                    ftri,
+                    decision,
+                    is_calib,
+                    OUTPUT_TRUE_FALSE);
+
+
+                return 1;
+            }
+
+            // Fixture on but the program holds none: behave as if it were off.
+        }
+
+        else
+        {
+            const FixtureTransform t =
+                fixture_binding::transformOf(ftri);
+
+
+            const cv::Rect moved =
+                FixtureLocator::transformRect(
+                    t,
+                    area)
+                    .boundingRect() &
+                frame;
+
+
+            if (moved.width > 0 &&
+                moved.height > 0)
+            {
+                area =
+                    moved;
+            }
+        }
+    }
+
+
+
+    info1.detection_roi =
+        area;
+
+
+
+    //========================================================
+    // MEASURE
+    //========================================================
+
+    output_val =
+        color_measurement(
+            _img,
+            cv::Rect(),
+            info1,
+            OverlayImage);
+
+
+
+    //========================================================
+    // ERROR OVERLAY
+    //========================================================
+
+    if (output_val < 0 &&
+        !info1.last_error.empty())
+    {
+        cv::putText(
+            OverlayImage,
+            "COLOR MEASUREMENT: " +
+                info1.last_error,
+            cv::Point(
+                25,
+                250),
+            cv::FONT_HERSHEY_DUPLEX,
+            0.65,
+            cv::Scalar(
+                0,
+                0,
+                255),
+            2,
+            cv::LINE_AA);
+    }
+
+
+
+    //========================================================
+    // OUTPUT
+    //========================================================
+
+    set_ftri_mparams(
+        output_val,
+        ftri,
+        decision,
+        is_calib,
+        OUTPUT_TRUE_FALSE);
+
+
+
+    return 1;
+}
+
+
+} // namespace ns_sv_vizbot_color_measurement

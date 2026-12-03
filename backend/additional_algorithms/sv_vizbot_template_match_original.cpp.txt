@@ -1,0 +1,1384 @@
+#include "sv_vizbot_template_match.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <vector>
+
+sv_vizbot_template_match_archive_struct
+    sv_vizbot_template_match_calib_archive_arr[NoOfCamera_for_subprogram];
+
+sv_vizbot_template_match_archive_struct
+    sv_vizbot_template_match_infer_archive_arr[NoOfParts_for_subprogram];
+
+namespace ns_sv_vizbot_template_match
+{
+
+std::string xmlSnippet;
+
+enum ftri_mode
+{
+    OUTPUT_MM = 1,
+    OUTPUT_PIX = 2,
+    OUTPUT_TRUE_FALSE = 3
+};
+
+static inline int clamp_int(int value, int low, int high)
+{
+    return std::max(low, std::min(value, high));
+}
+
+static inline cv::Rect clip_rect(const cv::Rect& r, const cv::Size& size)
+{
+    return r & cv::Rect(0, 0, size.width, size.height);
+}
+
+static cv::Mat sv_to_gray(const cv::Mat& src)
+{
+    if (src.empty())
+        return cv::Mat();
+
+    cv::Mat gray;
+    if (src.channels() == 1)
+        gray = src.clone();
+    else if (src.channels() == 3)
+        cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
+    else if (src.channels() == 4)
+        cv::cvtColor(src, gray, cv::COLOR_BGRA2GRAY);
+    else
+        return cv::Mat();
+
+    return gray;
+}
+
+static void initialise_overlay(const cv::Mat& image, cv::Mat& overlay)
+{
+    if (image.empty())
+        return;
+
+    if (overlay.empty() || overlay.size() != image.size())
+    {
+        if (image.channels() == 1)
+            cv::cvtColor(image, overlay, cv::COLOR_GRAY2BGR);
+        else
+            overlay = image.clone();
+        return;
+    }
+
+    if (overlay.channels() == 1)
+        cv::cvtColor(overlay, overlay, cv::COLOR_GRAY2BGR);
+}
+
+static cv::Mat sv_create_edges(
+        const cv::Mat& src,
+        const sv_vizbot_template_match_args& info1)
+{
+    if (src.empty())
+        return cv::Mat();
+
+    cv::Mat gray = sv_to_gray(src);
+    if (gray.empty())
+        return cv::Mat();
+
+    cv::Mat blurred;
+    int k = info1.edge_blur_kernel;
+
+    if (k > 1)
+    {
+        if ((k % 2) == 0)
+            k++;
+        cv::GaussianBlur(gray, blurred, cv::Size(k, k), 0);
+    }
+    else
+    {
+        blurred = gray.clone();
+    }
+
+    cv::Mat edges;
+    cv::Canny(blurred, edges, info1.canny_low, info1.canny_high);
+    return edges;
+}
+
+static bool sv_find_outer_contour(
+        const cv::Mat& src,
+        const sv_vizbot_template_match_args& info1,
+        std::vector<cv::Point>& bestContour,
+        cv::Rect& bestRect)
+{
+    bestContour.clear();
+    bestRect = cv::Rect();
+
+    if (src.empty())
+        return false;
+
+    cv::Mat edges = sv_create_edges(src, info1);
+    if (edges.empty())
+        return false;
+
+    int closeK = std::max(1, info1.outer_close_kernel);
+    if ((closeK % 2) == 0)
+        closeK++;
+
+    if (closeK > 1)
+    {
+        cv::Mat closeKernel = cv::getStructuringElement(
+            cv::MORPH_RECT,
+            cv::Size(closeK, closeK));
+
+        cv::morphologyEx(
+            edges,
+            edges,
+            cv::MORPH_CLOSE,
+            closeKernel,
+            cv::Point(-1, -1),
+            std::max(1, info1.outer_close_iterations));
+    }
+
+    int dilateK = std::max(1, info1.outer_dilate_kernel);
+    if ((dilateK % 2) == 0)
+        dilateK++;
+
+    if (dilateK > 1)
+    {
+        cv::Mat kernel = cv::getStructuringElement(
+            cv::MORPH_RECT,
+            cv::Size(dilateK, dilateK));
+
+        cv::dilate(
+            edges,
+            edges,
+            kernel,
+            cv::Point(-1, -1),
+            std::max(1, info1.outer_dilate_iterations));
+    }
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(
+        edges.clone(),
+        contours,
+        cv::RETR_EXTERNAL,
+        cv::CHAIN_APPROX_NONE);
+
+    if (contours.empty())
+        return false;
+
+    int bestIndex = -1;
+    double bestBoxArea = 0.0;
+
+    for (int i = 0; i < static_cast<int>(contours.size()); i++)
+    {
+        cv::Rect r = cv::boundingRect(contours[i]);
+        if (r.width < 10 || r.height < 10)
+            continue;
+
+        double boxArea = static_cast<double>(r.width) * static_cast<double>(r.height);
+        if (boxArea > bestBoxArea)
+        {
+            bestBoxArea = boxArea;
+            bestIndex = i;
+        }
+    }
+
+    if (bestIndex < 0)
+        return false;
+
+    bestContour = contours[bestIndex];
+    bestRect = cv::boundingRect(bestContour);
+    return true;
+}
+
+static bool sv_find_inner_contour(
+        const cv::Mat& src,
+        const sv_vizbot_template_match_args& info1,
+        std::vector<cv::Point>& bestContour,
+        cv::Rect& bestRect)
+{
+    bestContour.clear();
+    bestRect = cv::Rect();
+
+    if (src.empty())
+        return false;
+
+    cv::Mat edges = sv_create_edges(src, info1);
+    if (edges.empty())
+        return false;
+
+    int k = std::max(1, info1.inner_close_kernel);
+    if ((k % 2) == 0)
+        k++;
+
+    if (k > 1)
+    {
+        cv::Mat kernel = cv::getStructuringElement(
+            cv::MORPH_RECT,
+            cv::Size(k, k));
+
+        cv::morphologyEx(
+            edges,
+            edges,
+            cv::MORPH_CLOSE,
+            kernel,
+            cv::Point(-1, -1),
+            std::max(1, info1.inner_close_iterations));
+    }
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(
+        edges.clone(),
+        contours,
+        cv::RETR_EXTERNAL,
+        cv::CHAIN_APPROX_NONE);
+
+    if (contours.empty())
+        return false;
+
+    int bestIndex = -1;
+    double bestScore = 0.0;
+
+    for (int i = 0; i < static_cast<int>(contours.size()); i++)
+    {
+        double area = std::fabs(cv::contourArea(contours[i]));
+        cv::Rect r = cv::boundingRect(contours[i]);
+        double boxArea = static_cast<double>(r.width) * static_cast<double>(r.height);
+
+        double selectionScore = std::max(area, boxArea * 0.25);
+        if (area < info1.min_inner_contour_area &&
+            boxArea < info1.min_inner_contour_area)
+        {
+            continue;
+        }
+
+        if (selectionScore > bestScore)
+        {
+            bestScore = selectionScore;
+            bestIndex = i;
+        }
+    }
+
+    if (bestIndex < 0)
+    {
+        double largestBox = 0.0;
+        for (int i = 0; i < static_cast<int>(contours.size()); i++)
+        {
+            cv::Rect r = cv::boundingRect(contours[i]);
+            double box = static_cast<double>(r.width) * static_cast<double>(r.height);
+            if (box > largestBox)
+            {
+                largestBox = box;
+                bestIndex = i;
+            }
+        }
+    }
+
+    if (bestIndex < 0)
+        return false;
+
+    bestContour = contours[bestIndex];
+    bestRect = cv::boundingRect(bestContour);
+    return true;
+}
+
+static bool sv_get_shape_descriptor(
+        const std::vector<cv::Point>& contour,
+        const sv_vizbot_template_match_args& info1,
+        sv_shape_descriptor& d)
+{
+    d = sv_shape_descriptor();
+    if (contour.size() < 3)
+        return false;
+
+    d.area = std::fabs(cv::contourArea(contour));
+    d.perimeter = cv::arcLength(contour, true);
+
+    if (d.area <= 0.0 || d.perimeter <= 0.0)
+        return false;
+
+    d.circularity = (4.0 * CV_PI * d.area) / (d.perimeter * d.perimeter);
+    d.circularity = std::max(0.0, std::min(1.0, d.circularity));
+
+    cv::Rect r = cv::boundingRect(contour);
+    if (r.width <= 0 || r.height <= 0)
+        return false;
+
+    d.aspect_ratio = static_cast<double>(std::min(r.width, r.height)) /
+                     static_cast<double>(std::max(r.width, r.height));
+
+    double rectArea = static_cast<double>(r.width) * static_cast<double>(r.height);
+    if (rectArea > 0.0)
+        d.extent = d.area / rectArea;
+
+    d.extent = std::max(0.0, std::min(1.0, d.extent));
+
+    std::vector<cv::Point> hull;
+    cv::convexHull(contour, hull);
+    double hullArea = std::fabs(cv::contourArea(hull));
+
+    if (hullArea > 0.0)
+        d.solidity = d.area / hullArea;
+
+    d.solidity = std::max(0.0, std::min(1.0, d.solidity));
+
+    std::vector<cv::Point> approx;
+    double epsilon = info1.polygon_epsilon_ratio * d.perimeter;
+    cv::approxPolyDP(contour, approx, epsilon, true);
+    d.vertices = static_cast<int>(approx.size());
+
+    return true;
+}
+
+static double sv_ratio_similarity(double a, double b)
+{
+    a = std::fabs(a);
+    b = std::fabs(b);
+
+    if (a < 1e-9 && b < 1e-9)
+        return 1.0;
+    if (a < 1e-9 || b < 1e-9)
+        return 0.0;
+
+    return std::min(a, b) / std::max(a, b);
+}
+
+static double sv_compare_shape_geometry(
+        const std::vector<cv::Point>& templateContour,
+        const std::vector<cv::Point>& testContour,
+        const sv_vizbot_template_match_args& info1)
+{
+    if (templateContour.empty() || testContour.empty())
+        return 0.0;
+
+    sv_shape_descriptor t;
+    sv_shape_descriptor s;
+
+    if (!sv_get_shape_descriptor(templateContour, info1, t))
+        return 0.0;
+    if (!sv_get_shape_descriptor(testContour, info1, s))
+        return 0.0;
+
+    double huDistance = cv::matchShapes(
+        templateContour,
+        testContour,
+        cv::CONTOURS_MATCH_I1,
+        0.0);
+
+    if (!std::isfinite(huDistance))
+        huDistance = 1000.0;
+
+    double huScore = std::exp(-info1.hu_distance_scale * huDistance);
+    huScore = std::max(0.0, std::min(1.0, huScore));
+
+    double circularityScore = sv_ratio_similarity(t.circularity, s.circularity);
+    double extentScore = sv_ratio_similarity(t.extent, s.extent);
+    double aspectScore = sv_ratio_similarity(t.aspect_ratio, s.aspect_ratio);
+    double solidityScore = sv_ratio_similarity(t.solidity, s.solidity);
+
+    int vertexDifference = std::abs(t.vertices - s.vertices);
+    double vertexScore = std::exp(-0.35 * static_cast<double>(vertexDifference));
+
+    double totalWeight =
+        info1.weight_hu +
+        info1.weight_circularity +
+        info1.weight_extent +
+        info1.weight_aspect +
+        info1.weight_solidity +
+        info1.weight_vertices;
+
+    if (totalWeight <= 0.0)
+        return 0.0;
+
+    double score =
+        (info1.weight_hu * huScore +
+         info1.weight_circularity * circularityScore +
+         info1.weight_extent * extentScore +
+         info1.weight_aspect * aspectScore +
+         info1.weight_solidity * solidityScore +
+         info1.weight_vertices * vertexScore) /
+        totalWeight;
+
+    return std::max(0.0, std::min(1.0, score));
+}
+
+static int set_ftri_mparams_scores(
+        double outer_score_percent,
+        double inner_score_percent,
+        bool pass_decision,
+        features* ftri,
+        bool& decision)
+{
+    if (ftri == nullptr)
+        return -1;
+
+    while (ftri->mParam.size() < 2)
+        ftri->mParam.push_back(0.0);
+
+    // Populate mParam[0] (Outer score) and mParam[1] (Inner score) for UI display
+    ftri->mParam[0] = outer_score_percent;
+    ftri->mParam[1] = inner_score_percent;
+
+    if (!pass_decision)
+    {
+        ftri->decision = false;
+        decision = false;
+        ftri->defect_count++;
+    }
+    else
+    {
+        ftri->decision = true;
+        decision = true;
+    }
+
+    return 1;
+}
+
+static void get_current_program_info(
+        sv_vizbot_template_match_archive_struct*& info1_out,
+        features* ftri,
+        bool is_calib,
+        int frame_idx)
+{
+    if (ftri == nullptr)
+    {
+        info1_out = nullptr;
+        return;
+    }
+
+    if (is_calib)
+    {
+        const int idx = clamp_int(
+            ftri->cam_id - 1,
+            0,
+            NoOfCamera_for_subprogram - 1);
+
+        info1_out = &sv_vizbot_template_match_calib_archive_arr[idx];
+    }
+    else
+    {
+        const int idx = clamp_int(
+            frame_idx,
+            0,
+            NoOfParts_for_subprogram - 1);
+
+        info1_out = &sv_vizbot_template_match_infer_archive_arr[idx];
+    }
+}
+
+double vizbot_template_match_calib(
+        cv::Mat _img,
+        sv_vizbot_template_match_args& info1,
+        cv::Mat& OverlayImage)
+{
+    info1.last_error.clear();
+    info1.template_valid = false;
+    info1.pass = false;
+
+    if (_img.empty())
+    {
+        info1.last_error = "empty image";
+        return -1;
+    }
+
+    initialise_overlay(_img, OverlayImage);
+
+    info1.outer_roi = clip_rect(info1.outer_roi, _img.size());
+    if (info1.outer_roi.width <= 0 || info1.outer_roi.height <= 0)
+    {
+        info1.last_error = "invalid outer ROI";
+        return -1;
+    }
+
+    cv::Mat outerPatch = _img(info1.outer_roi).clone();
+    bool outerFound = sv_find_outer_contour(
+        outerPatch,
+        info1,
+        info1.templateOuterContour,
+        info1.templateOuterRect);
+
+    if (!outerFound || info1.templateOuterContour.empty())
+    {
+        info1.last_error = "failed to find outer contour in template ROI";
+        cv::rectangle(OverlayImage, info1.outer_roi, cv::Scalar(0, 0, 255), info1.lt, cv::LINE_AA);
+        return -1;
+    }
+
+    cv::rectangle(OverlayImage, info1.outer_roi, cv::Scalar(0, 165, 255), info1.lt, cv::LINE_AA);
+    cv::putText(
+        OverlayImage,
+        "OUTER ROI",
+        cv::Point(info1.outer_roi.x, std::max(25, info1.outer_roi.y + 25)),
+        cv::FONT_HERSHEY_SIMPLEX,
+        0.6,
+        cv::Scalar(0, 165, 255),
+        2,
+        cv::LINE_AA);
+
+    std::vector<cv::Point> outerContourGlobal;
+    outerContourGlobal.reserve(info1.templateOuterContour.size());
+    for (const auto& pt : info1.templateOuterContour)
+    {
+        outerContourGlobal.push_back(cv::Point(pt.x + info1.outer_roi.x, pt.y + info1.outer_roi.y));
+    }
+
+    std::vector<std::vector<cv::Point>> vvOuter;
+    vvOuter.push_back(outerContourGlobal);
+    cv::drawContours(OverlayImage, vvOuter, 0, cv::Scalar(0, 255, 0), info1.lt, cv::LINE_AA);
+
+    bool hasInner = false;
+
+    // Process Inner ROI ONLY if 2nd ROI was explicitly selected by the user inside/on the template
+    if (info1.inner_roi.width > 0 && info1.inner_roi.height > 0)
+    {
+        info1.inner_roi = clip_rect(info1.inner_roi, _img.size());
+        if (info1.inner_roi.width > 0 && info1.inner_roi.height > 0)
+        {
+            cv::Mat innerPatch = _img(info1.inner_roi).clone();
+            bool innerFound = sv_find_inner_contour(
+                innerPatch,
+                info1,
+                info1.templateInnerContour,
+                info1.templateInnerRect);
+
+            if (innerFound && !info1.templateInnerContour.empty())
+            {
+                hasInner = true;
+                cv::rectangle(OverlayImage, info1.inner_roi, cv::Scalar(255, 255, 0), info1.lt, cv::LINE_AA);
+                cv::putText(
+                    OverlayImage,
+                    "INNER ROI",
+                    cv::Point(info1.inner_roi.x, std::max(25, info1.inner_roi.y + 25)),
+                    cv::FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    cv::Scalar(255, 255, 0),
+                    2,
+                    cv::LINE_AA);
+
+                std::vector<cv::Point> innerContourGlobal;
+                innerContourGlobal.reserve(info1.templateInnerContour.size());
+                for (const auto& pt : info1.templateInnerContour)
+                {
+                    innerContourGlobal.push_back(cv::Point(pt.x + info1.inner_roi.x, pt.y + info1.inner_roi.y));
+                }
+
+                std::vector<std::vector<cv::Point>> vvInner;
+                vvInner.push_back(innerContourGlobal);
+                cv::drawContours(OverlayImage, vvInner, 0, cv::Scalar(0, 255, 255), info1.lt, cv::LINE_AA);
+            }
+        }
+    }
+
+    if (!hasInner)
+    {
+        info1.templateInnerContour.clear();
+        info1.templateInnerRect = cv::Rect();
+        info1.inner_roi = cv::Rect();
+    }
+
+    info1.template_valid = true;
+    info1.pass = true;
+    info1.outer_score = 1.0;
+    info1.inner_score = hasInner ? 1.0 : 0.0;
+    info1.outer_ok = true;
+    info1.inner_ok = true;
+
+    // Render Overlay Text
+    cv::putText(
+        OverlayImage,
+        "Outer Shape: 100.00%",
+        cv::Point(25, 40),
+        cv::FONT_HERSHEY_SIMPLEX,
+        0.6,
+        cv::Scalar(0, 255, 0),
+        2,
+        cv::LINE_AA);
+
+    if (hasInner)
+    {
+        cv::putText(
+            OverlayImage,
+            "Inner Shape: 100.00%",
+            cv::Point(25, 70),
+            cv::FONT_HERSHEY_SIMPLEX,
+            0.6,
+            cv::Scalar(0, 255, 0),
+            2,
+            cv::LINE_AA);
+    }
+
+    cv::putText(
+        OverlayImage,
+        "FINAL : OK (CALIBRATED)",
+        cv::Point(25, hasInner ? 105 : 75),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.8,
+        cv::Scalar(0, 255, 0),
+        2,
+        cv::LINE_AA);
+
+    return 100.0;
+}
+
+double vizbot_template_match_infer(
+        cv::Mat _img,
+        sv_vizbot_template_match_args& info1,
+        cv::Mat& OverlayImage)
+{
+    info1.last_error.clear();
+    info1.pass = false;
+    info1.outer_score = 0.0;
+    info1.inner_score = 0.0;
+    info1.outer_ok = false;
+    info1.inner_ok = false;
+
+    if (_img.empty())
+    {
+        info1.last_error = "empty image";
+        return -1;
+    }
+
+    if (!info1.template_valid || info1.templateOuterContour.empty())
+    {
+        info1.last_error = "template not calibrated";
+        return -1;
+    }
+
+    initialise_overlay(_img, OverlayImage);
+
+    // Search outer contour within outer ROI (or full image if patch empty)
+    cv::Rect outerSearchRoi = clip_rect(info1.outer_roi, _img.size());
+    if (outerSearchRoi.width <= 0 || outerSearchRoi.height <= 0)
+        outerSearchRoi = cv::Rect(0, 0, _img.cols, _img.rows);
+
+    cv::Mat outerSearchPatch = _img(outerSearchRoi).clone();
+    std::vector<cv::Point> testOuterContourLocal;
+    cv::Rect testOuterRectLocal;
+    bool outerFound = sv_find_outer_contour(
+        outerSearchPatch,
+        info1,
+        testOuterContourLocal,
+        testOuterRectLocal);
+
+    if (!outerFound || testOuterContourLocal.empty())
+    {
+        outerSearchRoi = cv::Rect(0, 0, _img.cols, _img.rows);
+        outerFound = sv_find_outer_contour(
+            _img,
+            info1,
+            testOuterContourLocal,
+            testOuterRectLocal);
+    }
+
+    std::vector<cv::Point> testOuterContourGlobal;
+    cv::Rect testOuterRectGlobal = testOuterRectLocal;
+
+    if (outerFound && !testOuterContourLocal.empty())
+    {
+        testOuterContourGlobal.reserve(testOuterContourLocal.size());
+        for (const auto& p : testOuterContourLocal)
+        {
+            testOuterContourGlobal.push_back(cv::Point(p.x + outerSearchRoi.x, p.y + outerSearchRoi.y));
+        }
+        testOuterRectGlobal.x += outerSearchRoi.x;
+        testOuterRectGlobal.y += outerSearchRoi.y;
+
+        info1.outer_score = sv_compare_shape_geometry(
+            info1.templateOuterContour,
+            testOuterContourLocal,
+            info1);
+    }
+
+    info1.outer_ok = (info1.outer_score * 100.0 >= info1.min_outer_score);
+
+    // Check if inner template was calibrated by user (when 2 ROIs were selected)
+    bool hasInnerTemplate = (!info1.templateInnerContour.empty() &&
+                             info1.inner_roi.width > 0 &&
+                             info1.inner_roi.height > 0 &&
+                             info1.outer_roi.width > 0 &&
+                             info1.outer_roi.height > 0);
+
+    bool innerFound = false;
+    cv::Rect innerSearchRect;
+    std::vector<cv::Point> testInnerContourLocal;
+    cv::Rect testInnerRectLocal;
+
+    if (hasInnerTemplate && outerFound)
+    {
+        double templateInnerCenterX = info1.inner_roi.x + info1.inner_roi.width * 0.5;
+        double templateInnerCenterY = info1.inner_roi.y + info1.inner_roi.height * 0.5;
+
+        double relCenterX = (templateInnerCenterX - info1.outer_roi.x) / static_cast<double>(info1.outer_roi.width);
+        double relCenterY = (templateInnerCenterY - info1.outer_roi.y) / static_cast<double>(info1.outer_roi.height);
+
+        double relWidth = static_cast<double>(info1.inner_roi.width) / info1.outer_roi.width;
+        double relHeight = static_cast<double>(info1.inner_roi.height) / info1.outer_roi.height;
+
+        int predictedCenterX = cvRound(testOuterRectGlobal.x + relCenterX * testOuterRectGlobal.width);
+        int predictedCenterY = cvRound(testOuterRectGlobal.y + relCenterY * testOuterRectGlobal.height);
+
+        int predictedWidth = std::max(10, cvRound(relWidth * testOuterRectGlobal.width));
+        int predictedHeight = std::max(10, cvRound(relHeight * testOuterRectGlobal.height));
+
+        int margin = std::max(0, info1.inner_search_margin);
+
+        innerSearchRect = cv::Rect(
+            predictedCenterX - predictedWidth / 2 - margin,
+            predictedCenterY - predictedHeight / 2 - margin,
+            predictedWidth + (2 * margin),
+            predictedHeight + (2 * margin));
+
+        innerSearchRect = clip_rect(innerSearchRect, _img.size());
+
+        if (innerSearchRect.width > 0 && innerSearchRect.height > 0)
+        {
+            cv::Mat innerSearchPatch = _img(innerSearchRect).clone();
+            innerFound = sv_find_inner_contour(
+                innerSearchPatch,
+                info1,
+                testInnerContourLocal,
+                testInnerRectLocal);
+
+            if (innerFound && !testInnerContourLocal.empty())
+            {
+                info1.inner_score = sv_compare_shape_geometry(
+                    info1.templateInnerContour,
+                    testInnerContourLocal,
+                    info1);
+            }
+        }
+    }
+
+    if (hasInnerTemplate)
+        info1.inner_ok = (info1.inner_score * 100.0 >= info1.min_inner_score);
+    else
+        info1.inner_ok = true;
+
+    info1.pass = info1.outer_ok && info1.inner_ok;
+
+    // Render Overlays
+    if (info1.display)
+    {
+        cv::Scalar outerColor = info1.outer_ok ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255);
+        cv::Scalar innerColor = info1.inner_ok ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255);
+
+        if (outerFound && !testOuterContourGlobal.empty())
+        {
+            std::vector<std::vector<cv::Point>> vv;
+            vv.push_back(testOuterContourGlobal);
+            cv::drawContours(OverlayImage, vv, 0, outerColor, info1.lt, cv::LINE_AA);
+        }
+
+        if (hasInnerTemplate && innerFound && !testInnerContourLocal.empty())
+        {
+            std::vector<cv::Point> testInnerContourGlobal;
+            testInnerContourGlobal.reserve(testInnerContourLocal.size());
+            for (const auto& p : testInnerContourLocal)
+            {
+                testInnerContourGlobal.push_back(cv::Point(p.x + innerSearchRect.x, p.y + innerSearchRect.y));
+            }
+
+            std::vector<std::vector<cv::Point>> vv;
+            vv.push_back(testInnerContourGlobal);
+            cv::drawContours(OverlayImage, vv, 0, innerColor, info1.lt, cv::LINE_AA);
+        }
+
+        if (hasInnerTemplate && innerSearchRect.width > 0 && innerSearchRect.height > 0)
+        {
+            cv::rectangle(OverlayImage, innerSearchRect, cv::Scalar(255, 165, 0), 1, cv::LINE_AA);
+        }
+
+        char textBuffer[128];
+        std::snprintf(
+            textBuffer,
+            sizeof(textBuffer),
+            "Outer Shape: %.2f%%",
+            info1.outer_score * 100.0);
+
+        cv::putText(
+            OverlayImage,
+            textBuffer,
+            cv::Point(25, 40),
+            cv::FONT_HERSHEY_SIMPLEX,
+            0.6,
+            outerColor,
+            2,
+            cv::LINE_AA);
+
+        if (hasInnerTemplate)
+        {
+            std::snprintf(
+                textBuffer,
+                sizeof(textBuffer),
+                "Inner Shape: %.2f%%",
+                info1.inner_score * 100.0);
+
+            cv::putText(
+                OverlayImage,
+                textBuffer,
+                cv::Point(25, 70),
+                cv::FONT_HERSHEY_SIMPLEX,
+                0.6,
+                innerColor,
+                2,
+                cv::LINE_AA);
+        }
+
+        cv::putText(
+            OverlayImage,
+            info1.pass ? "FINAL : OK" : "FINAL : NG",
+            cv::Point(25, hasInnerTemplate ? 105 : 75),
+            cv::FONT_HERSHEY_DUPLEX,
+            0.8,
+            info1.pass ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255),
+            2,
+            cv::LINE_AA);
+    }
+
+    return info1.pass ? (info1.outer_score * 100.0) : -1.0;
+}
+
+
+
+double vizbot_template_match_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx)
+{
+    (void)camera_info1;
+
+    if (_img.empty() || ftri == nullptr)
+    {
+        decision = false;
+        return -1;
+    }
+
+    initialise_overlay(_img, OverlayImage);
+
+    // ============================================================
+    // Get current archive
+    // ============================================================
+    sv_vizbot_template_match_archive_struct* program_info1_ptr = nullptr;
+
+    get_current_program_info(
+        program_info1_ptr,
+        ftri,
+        is_calib,
+        frame_idx);
+
+    if (program_info1_ptr == nullptr)
+    {
+        decision = false;
+        return -1;
+    }
+
+    sv_vizbot_template_match_args& info1 =
+        program_info1_ptr->sv_vizbot_template_match_info1;
+
+
+    // ============================================================
+    // UI PARAMETERS
+    // ============================================================
+
+    if (ftri->cParam.size() > 0)
+        info1.min_outer_score =
+            clamp_int(static_cast<int>(ftri->cParam[0]), 0, 100);
+
+    if (ftri->cParam.size() > 1)
+        info1.min_inner_score =
+            clamp_int(static_cast<int>(ftri->cParam[1]), 0, 100);
+
+    if (ftri->cParam.size() > 2)
+        info1.lt =
+            std::max(1, static_cast<int>(ftri->cParam[2]));
+
+    if (ftri->cParam.size() > 3)
+        info1.inner_search_margin =
+            std::max(0, static_cast<int>(ftri->cParam[3]));
+
+    if (ftri->cParam.size() > 4)
+        info1.canny_low =
+            std::max(1.0, ftri->cParam[4]);
+
+    if (ftri->cParam.size() > 5)
+        info1.canny_high =
+            std::max(1.0, ftri->cParam[5]);
+
+    if (ftri->cParam.size() > 6)
+        info1.outer_close_kernel =
+            std::max(1, static_cast<int>(ftri->cParam[6]));
+
+    if (ftri->cParam.size() > 7)
+        info1.hu_distance_scale =
+            std::max(1.0, ftri->cParam[7]);
+
+
+    const cv::Rect img_bounds(
+        0,
+        0,
+        _img.cols,
+        _img.rows);
+
+
+    // ============================================================
+    // Helper: check whether an ROI is really user selected
+    // ============================================================
+
+    auto getValidROI =
+        [&](cv::Rect r) -> cv::Rect
+    {
+        r &= img_bounds;
+
+        if (r.width <= 0 || r.height <= 0)
+            return cv::Rect();
+
+        // Reject entire image
+        if (r.x == 0 &&
+            r.y == 0 &&
+            r.width == _img.cols &&
+            r.height == _img.rows)
+        {
+            return cv::Rect();
+        }
+
+        return r;
+    };
+
+
+    // ============================================================
+    // Helper: compare two rectangles
+    // ============================================================
+
+    auto sameROI =
+        [](const cv::Rect& a,
+           const cv::Rect& b) -> bool
+    {
+        return (
+            a.x == b.x &&
+            a.y == b.y &&
+            a.width == b.width &&
+            a.height == b.height);
+    };
+
+
+    double output_val = -1.0;
+
+
+    // ============================================================
+    // CALIBRATION
+    // ============================================================
+
+    if (is_calib)
+    {
+        /*
+         * VERY IMPORTANT:
+         *
+         * Start from the previously stored ROIs.
+         *
+         * Do NOT make outer_roi empty on every caller invocation.
+         */
+        cv::Rect outer_roi =
+            getValidROI(info1.outer_roi);
+
+        cv::Rect inner_roi =
+            getValidROI(info1.inner_roi);
+
+
+        // ========================================================
+        // FIRST:
+        // See whether step_data already contains the two ROIs.
+        //
+        // If your UI actually stores multi-step ROI selections,
+        // this is the cleanest source.
+        // ========================================================
+
+        if (ftri->step_data.size() >= 1)
+        {
+            cv::Rect r0(
+                ftri->step_data[0].x,
+                ftri->step_data[0].y,
+                ftri->step_data[0].width,
+                ftri->step_data[0].height);
+
+            r0 = getValidROI(r0);
+
+            if (!r0.empty())
+            {
+                outer_roi = r0;
+                info1.outer_roi = r0;
+            }
+        }
+
+
+        if (ftri->step_data.size() >= 2)
+        {
+            cv::Rect r1(
+                ftri->step_data[1].x,
+                ftri->step_data[1].y,
+                ftri->step_data[1].width,
+                ftri->step_data[1].height);
+
+            r1 = getValidROI(r1);
+
+            if (!r1.empty())
+            {
+                inner_roi = r1;
+                info1.inner_roi = r1;
+            }
+        }
+
+
+        // ========================================================
+        // SECOND:
+        // Determine the ROI currently coming from the GUI.
+        //
+        // Try rt first.
+        // ========================================================
+
+        cv::Rect selected_roi =
+            getValidROI(rt);
+
+
+        // ========================================================
+        // THIRD:
+        // If rt is not carrying the ROI, try ftri x/y/w/h.
+        // ========================================================
+
+        if (selected_roi.empty())
+        {
+            cv::Rect ftri_roi(
+                ftri->x,
+                ftri->y,
+                ftri->width,
+                ftri->height);
+
+            selected_roi =
+                getValidROI(ftri_roi);
+        }
+
+
+        // ========================================================
+        // Sequential ROI capture
+        //
+        // 1st selected ROI -> outer
+        // 2nd different ROI -> inner
+        // ========================================================
+
+        if (!selected_roi.empty())
+        {
+            // ----------------------------------------------------
+            // No outer yet -> first selected ROI becomes outer
+            // ----------------------------------------------------
+            if (outer_roi.empty())
+            {
+                outer_roi = selected_roi;
+                info1.outer_roi = selected_roi;
+
+                std::cout
+                    << "[TemplateMatch] OUTER ROI selected: "
+                    << selected_roi.x << ", "
+                    << selected_roi.y << ", "
+                    << selected_roi.width << ", "
+                    << selected_roi.height
+                    << std::endl;
+            }
+
+            // ----------------------------------------------------
+            // Outer exists but inner doesn't ->
+            // second DIFFERENT ROI becomes inner
+            // ----------------------------------------------------
+            else if (inner_roi.empty())
+            {
+                if (!sameROI(selected_roi, outer_roi))
+                {
+                    inner_roi = selected_roi;
+                    info1.inner_roi = selected_roi;
+
+                    std::cout
+                        << "[TemplateMatch] INNER ROI selected: "
+                        << selected_roi.x << ", "
+                        << selected_roi.y << ", "
+                        << selected_roi.width << ", "
+                        << selected_roi.height
+                        << std::endl;
+                }
+            }
+        }
+
+
+        // ========================================================
+        // Debug information
+        // ========================================================
+
+        std::cout
+            << "[TemplateMatch] CALIB"
+            << " step_data=" << ftri->step_data.size()
+            << " rt=("
+            << rt.x << ","
+            << rt.y << ","
+            << rt.width << ","
+            << rt.height << ")"
+            << " ftriROI=("
+            << ftri->x << ","
+            << ftri->y << ","
+            << ftri->width << ","
+            << ftri->height << ")"
+            << std::endl;
+
+
+        // ========================================================
+        // OUTER NOT YET SELECTED
+        // ========================================================
+
+        if (outer_roi.empty())
+        {
+            info1.last_error =
+                "Select OUTER ROI";
+
+            decision = false;
+
+            if (info1.display)
+            {
+                cv::putText(
+                    OverlayImage,
+                    "SELECT OUTER ROI",
+                    cv::Point(25, 40),
+                    cv::FONT_HERSHEY_DUPLEX,
+                    0.8,
+                    cv::Scalar(0, 165, 255),
+                    2,
+                    cv::LINE_AA);
+            }
+
+            return 1;
+        }
+
+
+        // ========================================================
+        // Show stored OUTER ROI
+        // ========================================================
+
+        if (info1.display)
+        {
+            cv::rectangle(
+                OverlayImage,
+                outer_roi,
+                cv::Scalar(0, 165, 255),
+                info1.lt,
+                cv::LINE_AA);
+
+            cv::putText(
+                OverlayImage,
+                "OUTER ROI",
+                cv::Point(
+                    outer_roi.x,
+                    std::max(25, outer_roi.y - 5)),
+                cv::FONT_HERSHEY_SIMPLEX,
+                0.6,
+                cv::Scalar(0, 165, 255),
+                2,
+                cv::LINE_AA);
+        }
+
+
+        // ========================================================
+        // INNER NOT YET SELECTED
+        // ========================================================
+
+        if (inner_roi.empty())
+        {
+            info1.last_error =
+                "Select INNER ROI";
+
+            decision = false;
+
+            if (info1.display)
+            {
+                cv::putText(
+                    OverlayImage,
+                    "OUTER SELECTED - NOW SELECT INNER ROI",
+                    cv::Point(25, 40),
+                    cv::FONT_HERSHEY_DUPLEX,
+                    0.7,
+                    cv::Scalar(0, 165, 255),
+                    2,
+                    cv::LINE_AA);
+            }
+
+            return 1;
+        }
+
+
+        // ========================================================
+        // Both ROIs selected
+        // ========================================================
+
+        info1.outer_roi = outer_roi;
+        info1.inner_roi = inner_roi;
+
+
+        if (info1.display)
+        {
+            cv::rectangle(
+                OverlayImage,
+                outer_roi,
+                cv::Scalar(0, 165, 255),
+                info1.lt,
+                cv::LINE_AA);
+
+            cv::rectangle(
+                OverlayImage,
+                inner_roi,
+                cv::Scalar(255, 255, 0),
+                info1.lt,
+                cv::LINE_AA);
+
+            cv::putText(
+                OverlayImage,
+                "INNER ROI",
+                cv::Point(
+                    inner_roi.x,
+                    std::max(25, inner_roi.y - 5)),
+                cv::FONT_HERSHEY_SIMPLEX,
+                0.6,
+                cv::Scalar(255, 255, 0),
+                2,
+                cv::LINE_AA);
+        }
+
+
+        // ========================================================
+        // Clear OLD template data only AFTER both ROIs exist
+        // ========================================================
+
+        info1.templateOuterContour.clear();
+        info1.templateInnerContour.clear();
+
+        info1.templateOuterRect = cv::Rect();
+        info1.templateInnerRect = cv::Rect();
+
+        info1.template_valid = false;
+
+        info1.outer_score = 0.0;
+        info1.inner_score = 0.0;
+
+        info1.outer_ok = false;
+        info1.inner_ok = false;
+
+        info1.pass = false;
+        info1.last_error.clear();
+
+
+        // ========================================================
+        // Create template from both ROIs
+        // ========================================================
+
+        output_val =
+            vizbot_template_match_calib(
+                _img,
+                info1,
+                OverlayImage);
+    }
+
+
+    // ============================================================
+    // INFERENCE
+    // ============================================================
+
+    else
+    {
+        const int camIdx =
+            clamp_int(
+                ftri->cam_id - 1,
+                0,
+                NoOfCamera_for_subprogram - 1);
+
+
+        const sv_vizbot_template_match_args& calibInfo =
+            sv_vizbot_template_match_calib_archive_arr[camIdx]
+                .sv_vizbot_template_match_info1;
+
+
+        // Copy calibrated template
+        info1.template_valid =
+            calibInfo.template_valid;
+
+        info1.outer_roi =
+            calibInfo.outer_roi;
+
+        info1.inner_roi =
+            calibInfo.inner_roi;
+
+        info1.templateOuterContour =
+            calibInfo.templateOuterContour;
+
+        info1.templateOuterRect =
+            calibInfo.templateOuterRect;
+
+        info1.templateInnerContour =
+            calibInfo.templateInnerContour;
+
+        info1.templateInnerRect =
+            calibInfo.templateInnerRect;
+
+
+        output_val =
+            vizbot_template_match_infer(
+                _img,
+                info1,
+                OverlayImage);
+    }
+
+
+    // ============================================================
+    // ERROR TEXT
+    // ============================================================
+
+    if (output_val < 0 &&
+        !info1.last_error.empty())
+    {
+        cv::putText(
+            OverlayImage,
+            "TEMPLATE MATCH: " + info1.last_error,
+            cv::Point(25, 125),
+            cv::FONT_HERSHEY_DUPLEX,
+            0.65,
+            cv::Scalar(0, 0, 255),
+            2,
+            cv::LINE_AA);
+    }
+
+
+    // ============================================================
+    // OUTPUT SCORES
+    // ============================================================
+
+    double outer_pct =
+        info1.outer_score * 100.0;
+
+    double inner_pct =
+        (!info1.templateInnerContour.empty())
+        ? info1.inner_score * 100.0
+        : 0.0;
+
+
+    set_ftri_mparams_scores(
+        outer_pct,
+        inner_pct,
+        info1.pass,
+        ftri,
+        decision);
+
+
+    return 1;
+}
+
+
+}
+
+
+// namespace ns_sv_vizbot_template_match

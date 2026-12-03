@@ -1,0 +1,7 @@
+PaddleOCR PP-OCRv5 mobile models used by the OCR Tool (same set vizbot deploys
+to /var/lib/vizbot/paddleocr_ov_qt/models).
+  det_v5_mobile  text detector      rec_v5_mobile  recognizer      cls_v2_mobile  orientation classifier
+  *.onnx         for the paddle_ort engine (ONNX Runtime)
+  *.xml / *.bin  for the openvino engine (OpenVINO IR)
+  ppocrv5_dict.txt  the recognizer's character dictionary
+The OCR Tool finds this folder by itself; "OCR model folder" in its settings overrides it.

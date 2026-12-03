@@ -1,0 +1,1871 @@
+#include "sv_vizbot_color_contrast.h"
+
+#include "vision/FixtureBinding.h"
+#include "vision/FixtureLocator.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <iostream>
+#include <vector>
+
+
+sv_vizbot_color_contrast_archive_struct
+    sv_vizbot_color_contrast_calib_archive_arr[
+        NoOfCamera_for_subprogram];
+
+
+sv_vizbot_color_contrast_archive_struct
+    sv_vizbot_color_contrast_infer_archive_arr[
+        NoOfParts_for_subprogram];
+
+
+
+namespace ns_sv_vizbot_color_contrast
+{
+
+std::string xmlSnippet;
+
+
+
+enum ftri_mode
+{
+    OUTPUT_MM = 1,
+
+    OUTPUT_PIX = 2,
+
+    OUTPUT_TRUE_FALSE = 3
+};
+
+
+
+//============================================================
+// HELPERS
+//============================================================
+
+static inline int clamp_int(
+        int value,
+        int low,
+        int high)
+{
+    return std::max(
+        low,
+        std::min(
+            value,
+            high));
+}
+
+
+static inline double clamp_double(
+        double value,
+        double low,
+        double high)
+{
+    return std::max(
+        low,
+        std::min(
+            value,
+            high));
+}
+
+
+static inline cv::Rect clip_rect(
+        const cv::Rect& r,
+        const cv::Size& size)
+{
+    return r &
+        cv::Rect(
+            0,
+            0,
+            size.width,
+            size.height);
+}
+
+
+static cv::Mat make_bgr(
+        const cv::Mat& image)
+{
+    if (image.empty())
+    {
+        return cv::Mat();
+    }
+
+
+    if (image.channels() == 3)
+    {
+        return image.clone();
+    }
+
+
+    cv::Mat bgr;
+
+
+    cv::cvtColor(
+        image,
+        bgr,
+        cv::COLOR_GRAY2BGR);
+
+
+    return bgr;
+}
+
+
+
+static void initialise_overlay(
+        const cv::Mat& image,
+        cv::Mat& overlay)
+{
+    if (image.empty())
+    {
+        return;
+    }
+
+
+    if (overlay.empty() ||
+        overlay.size() != image.size())
+    {
+        if (image.channels() == 1)
+        {
+            cv::cvtColor(
+                image,
+                overlay,
+                cv::COLOR_GRAY2BGR);
+        }
+        else
+        {
+            overlay =
+                image.clone();
+        }
+
+
+        return;
+    }
+
+
+    if (overlay.channels() == 1)
+    {
+        cv::cvtColor(
+            overlay,
+            overlay,
+            cv::COLOR_GRAY2BGR);
+    }
+}
+
+
+
+//============================================================
+// CALIBRATION ROI DISPLAY
+//
+// Calibration:
+//
+// Template ROI  -> displayed
+// Detection ROI -> displayed
+//============================================================
+
+static void draw_calibration_rois(
+        cv::Mat& overlay,
+        const sv_vizbot_color_contrast_args& info1)
+{
+    //--------------------------------------------------------
+    // TEMPLATE ROI
+    //--------------------------------------------------------
+
+    if (info1.template_roi.width > 0 &&
+        info1.template_roi.height > 0)
+    {
+        cv::rectangle(
+            overlay,
+            info1.template_roi,
+            cv::Scalar(
+                255,
+                0,
+                255),
+            info1.lt,
+            cv::LINE_AA);
+
+
+        cv::putText(
+            overlay,
+            "TEMPLATE ROI",
+            cv::Point(
+                info1.template_roi.x,
+                std::max(
+                    25,
+                    info1.template_roi.y + 25)),
+            cv::FONT_HERSHEY_SIMPLEX,
+            0.65,
+            cv::Scalar(
+                255,
+                0,
+                255),
+            2,
+            cv::LINE_AA);
+    }
+
+
+    //--------------------------------------------------------
+    // DETECTION ROI
+    //--------------------------------------------------------
+
+    if (info1.detection_roi.width > 0 &&
+        info1.detection_roi.height > 0)
+    {
+        cv::rectangle(
+            overlay,
+            info1.detection_roi,
+            cv::Scalar(
+                0,
+                165,
+                255),
+            info1.lt,
+            cv::LINE_AA);
+
+
+        cv::putText(
+            overlay,
+            "DETECTION ROI",
+            cv::Point(
+                info1.detection_roi.x,
+                std::max(
+                    25,
+                    info1.detection_roi.y + 25)),
+            cv::FONT_HERSHEY_SIMPLEX,
+            0.65,
+            cv::Scalar(
+                0,
+                165,
+                255),
+            2,
+            cv::LINE_AA);
+    }
+}
+
+
+
+//============================================================
+// RUN MODE ROI DISPLAY
+//
+// IMPORTANT:
+//
+// Template ROI is NOT displayed.
+//
+// Only Detection ROI is displayed.
+//============================================================
+
+static void draw_detection_roi(
+        cv::Mat& overlay,
+        const sv_vizbot_color_contrast_args& info1)
+{
+    if (info1.detection_roi.width <= 0 ||
+        info1.detection_roi.height <= 0)
+    {
+        return;
+    }
+
+
+    cv::rectangle(
+        overlay,
+        info1.detection_roi,
+        cv::Scalar(
+            0,
+            165,
+            255),
+        info1.lt,
+        cv::LINE_AA);
+
+
+    cv::putText(
+        overlay,
+        "DETECTION ROI",
+        cv::Point(
+            info1.detection_roi.x,
+            std::max(
+                25,
+                info1.detection_roi.y + 25)),
+        cv::FONT_HERSHEY_SIMPLEX,
+        0.65,
+        cv::Scalar(
+            0,
+            165,
+            255),
+        2,
+        cv::LINE_AA);
+}
+
+
+
+//============================================================
+// BUILD HISTOGRAM
+//============================================================
+
+static bool build_histogram(
+        const cv::Mat& bgr,
+        int feature_type,
+        int brightness_enable,
+        cv::Mat& histogram)
+{
+    if (bgr.empty())
+    {
+        return false;
+    }
+
+
+    cv::Mat hsv;
+
+
+    cv::cvtColor(
+        bgr,
+        hsv,
+        cv::COLOR_BGR2HSV);
+
+
+
+    //--------------------------------------------------------
+    // Histogram parameters
+    //--------------------------------------------------------
+
+    const int h_bins = 50;
+
+    const int s_bins = 60;
+
+    const int v_bins = 60;
+
+
+
+    float h_range[] =
+    {
+        0.0f,
+        180.0f
+    };
+
+
+    float s_range[] =
+    {
+        0.0f,
+        256.0f
+    };
+
+
+    float v_range[] =
+    {
+        0.0f,
+        256.0f
+    };
+
+
+
+    feature_type =
+        clamp_int(
+            feature_type,
+            0,
+            1);
+
+
+    brightness_enable =
+        clamp_int(
+            brightness_enable,
+            0,
+            1);
+
+
+
+    //========================================================
+    // HISTOGRAM FEATURE
+    //========================================================
+
+    if (feature_type == 0)
+    {
+        //----------------------------------------------------
+        // Brightness Disable
+        //
+        // H + S
+        //----------------------------------------------------
+
+        if (brightness_enable == 0)
+        {
+            int histSize[] =
+            {
+                h_bins,
+                s_bins
+            };
+
+
+            const float* ranges[] =
+            {
+                h_range,
+                s_range
+            };
+
+
+            int channels[] =
+            {
+                0,
+                1
+            };
+
+
+            cv::calcHist(
+                &hsv,
+                1,
+                channels,
+                cv::Mat(),
+                histogram,
+                2,
+                histSize,
+                ranges);
+        }
+
+        //----------------------------------------------------
+        // Brightness Enable
+        //
+        // H + S + V
+        //----------------------------------------------------
+
+        else
+        {
+            int histSize[] =
+            {
+                h_bins,
+                s_bins,
+                v_bins
+            };
+
+
+            const float* ranges[] =
+            {
+                h_range,
+                s_range,
+                v_range
+            };
+
+
+            int channels[] =
+            {
+                0,
+                1,
+                2
+            };
+
+
+            cv::calcHist(
+                &hsv,
+                1,
+                channels,
+                cv::Mat(),
+                histogram,
+                3,
+                histSize,
+                ranges);
+        }
+    }
+
+
+    //========================================================
+    // CHROMATOGRAM FEATURE
+    //========================================================
+
+    else
+    {
+        //----------------------------------------------------
+        // Brightness Disable
+        //
+        // Hue only
+        //----------------------------------------------------
+
+        if (brightness_enable == 0)
+        {
+            const int histSize =
+                180;
+
+
+            const float* ranges[] =
+            {
+                h_range
+            };
+
+
+            const int channel =
+                0;
+
+
+            cv::calcHist(
+                &hsv,
+                1,
+                &channel,
+                cv::Mat(),
+                histogram,
+                1,
+                &histSize,
+                ranges);
+        }
+
+
+        //----------------------------------------------------
+        // Brightness Enable
+        //
+        // H + V
+        //----------------------------------------------------
+
+        else
+        {
+            int histSize[] =
+            {
+                h_bins,
+                v_bins
+            };
+
+
+            const float* ranges[] =
+            {
+                h_range,
+                v_range
+            };
+
+
+            int channels[] =
+            {
+                0,
+                2
+            };
+
+
+            cv::calcHist(
+                &hsv,
+                1,
+                channels,
+                cv::Mat(),
+                histogram,
+                2,
+                histSize,
+                ranges);
+        }
+    }
+
+
+
+    if (histogram.empty())
+    {
+        return false;
+    }
+
+
+
+    //--------------------------------------------------------
+    // Same normalization as original code
+    //--------------------------------------------------------
+
+    cv::normalize(
+        histogram,
+        histogram,
+        0,
+        1,
+        cv::NORM_MINMAX);
+
+
+    return true;
+}
+
+
+
+//============================================================
+// CALCULATE SIMILARITY
+//============================================================
+
+static double calculate_similarity(
+        const cv::Mat& template_bgr,
+        const cv::Mat& detection_bgr,
+        int feature_type,
+        int brightness_enable)
+{
+    cv::Mat template_hist;
+
+    cv::Mat detection_hist;
+
+
+
+    if (!build_histogram(
+            template_bgr,
+            feature_type,
+            brightness_enable,
+            template_hist))
+    {
+        return 0.0;
+    }
+
+
+
+    if (!build_histogram(
+            detection_bgr,
+            feature_type,
+            brightness_enable,
+            detection_hist))
+    {
+        return 0.0;
+    }
+
+
+
+    //--------------------------------------------------------
+    // Correlation
+    //
+    // Original output = -1 to +1
+    //--------------------------------------------------------
+
+    const double correlation =
+        cv::compareHist(
+            template_hist,
+            detection_hist,
+            cv::HISTCMP_CORREL);
+
+
+
+    //--------------------------------------------------------
+    // Convert:
+    //
+    // -1..1
+    //
+    // to
+    //
+    // 0..100
+    //--------------------------------------------------------
+
+    const double similarity =
+        ((correlation + 1.0) /
+         2.0) *
+        100.0;
+
+
+
+    return clamp_double(
+        similarity,
+        0.0,
+        100.0);
+}
+
+
+
+//============================================================
+// SENSITIVITY
+//============================================================
+
+static double get_sensitivity_tolerance(
+        int sensitivity)
+{
+    sensitivity =
+        clamp_int(
+            sensitivity,
+            0,
+            2);
+
+
+    //--------------------------------------------------------
+    // Low
+    //--------------------------------------------------------
+
+    if (sensitivity == 0)
+    {
+        return 0.0;
+    }
+
+
+    //--------------------------------------------------------
+    // Medium
+    //--------------------------------------------------------
+
+    if (sensitivity == 1)
+    {
+        return 5.0;
+    }
+
+
+    //--------------------------------------------------------
+    // High
+    //--------------------------------------------------------
+
+    return 10.0;
+}
+
+
+
+//============================================================
+// OUTPUT
+//============================================================
+
+static int set_ftri_mparams_as_true_false(
+        double output_val,
+        features* ftri,
+        bool& decision,
+        bool is_calib)
+{
+    (void)is_calib;
+
+
+    //--------------------------------------------------------
+    // Prevent mParam crash
+    //--------------------------------------------------------
+
+    while (ftri->mParam.size() < 2)
+    {
+        ftri->mParam.push_back(
+            0.0);
+    }
+
+
+
+    ftri->mParam[0] =
+        output_val;
+
+
+    ftri->mParam[1] =
+        output_val;
+
+
+
+    if (output_val <= 0)
+    {
+        ftri->decision =
+            false;
+
+
+        decision =
+            false;
+
+
+        ftri->defectCount++;
+    }
+
+    else
+    {
+        ftri->decision =
+            true;
+    }
+
+
+    return 1;
+}
+
+
+
+static int set_ftri_mparams(
+        double output_val,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int mode)
+{
+    (void)mode;
+
+
+    return
+        set_ftri_mparams_as_true_false(
+            output_val,
+            ftri,
+            decision,
+            is_calib);
+}
+
+
+/*
+ * What this feature measures is a SCORE, so that is what it reports.
+ *
+ * The donor put +1/-1 in mParam, which is what the Overview table and the
+ * measured line above PASS/FAIL both read, so the operator saw "1.00 bool"
+ * rather than how well the colour matched. Writing the score there is not
+ * enough on its own: set_ftri_mparams_as_true_false() derives the verdict FROM
+ * the value by testing it against zero, and every score except an exact 0
+ * would then pass.
+ *
+ * So the value and the verdict are passed separately. info1.pass -- which
+ * already accounts for the sensitivity bonus and is what the overlay draws --
+ * stays the only thing that decides.
+ */
+static int set_ftri_mparams_as_score(
+        double score,
+        bool pass,
+        features* ftri,
+        bool& decision)
+{
+    while (ftri->mParam.size() < 2)
+    {
+        ftri->mParam.push_back(0.0);
+    }
+
+    ftri->mParam[0] = score;
+    ftri->mParam[1] = score;
+
+    ftri->decision = pass;
+
+    if (!pass)
+    {
+        decision = false;
+        ftri->defectCount++;
+    }
+
+    return 1;
+}
+
+
+
+//============================================================
+// GET ARCHIVE
+//============================================================
+
+static void get_current_program_info(
+        sv_vizbot_color_contrast_archive_struct*&
+            info1_out,
+        features* ftri,
+        bool is_calib,
+        int frame_idx)
+{
+    //--------------------------------------------------------
+    // Calibration archive
+    //--------------------------------------------------------
+
+    if (is_calib)
+    {
+        const int idx =
+            clamp_int(
+                ftri->cam_id - 1,
+                0,
+                NoOfCamera_for_subprogram - 1);
+
+
+        info1_out =
+            &sv_vizbot_color_contrast_calib_archive_arr[
+                idx];
+    }
+
+
+    //--------------------------------------------------------
+    // Inference archive
+    //--------------------------------------------------------
+
+    else
+    {
+        const int idx =
+            clamp_int(
+                frame_idx,
+                0,
+                NoOfParts_for_subprogram - 1);
+
+
+        info1_out =
+            &sv_vizbot_color_contrast_infer_archive_arr[
+                idx];
+    }
+}
+
+
+
+//============================================================
+// CALIBRATION
+//============================================================
+
+double color_contrast_calib(
+        cv::Mat _img,
+        sv_vizbot_color_contrast_args& info1,
+        cv::Mat& OverlayImage)
+{
+    info1.last_error.clear();
+
+    info1.template_valid =
+        false;
+
+    info1.roi_selection_valid =
+        false;
+
+    info1.pass =
+        false;
+
+    info1.similarity =
+        0.0;
+
+    info1.tolerance =
+        0.0;
+
+
+
+    if (_img.empty())
+    {
+        info1.last_error =
+            "empty image";
+
+
+        return -1;
+    }
+
+
+
+    cv::Mat bgr =
+        make_bgr(
+            _img);
+
+
+
+    initialise_overlay(
+        bgr,
+        OverlayImage);
+
+
+
+    //--------------------------------------------------------
+    // Validate Template ROI
+    //--------------------------------------------------------
+
+    info1.template_roi =
+        clip_rect(
+            info1.template_roi,
+            bgr.size());
+
+
+
+    //--------------------------------------------------------
+    // Validate Detection ROI
+    //--------------------------------------------------------
+
+    info1.detection_roi =
+        clip_rect(
+            info1.detection_roi,
+            bgr.size());
+
+
+
+    if (info1.template_roi.width <= 0 ||
+        info1.template_roi.height <= 0)
+    {
+        info1.last_error =
+            "invalid template ROI";
+
+
+        return -1;
+    }
+
+
+
+    if (info1.detection_roi.width <= 0 ||
+        info1.detection_roi.height <= 0)
+    {
+        info1.last_error =
+            "invalid detection ROI";
+
+
+        draw_calibration_rois(
+            OverlayImage,
+            info1);
+
+
+        return -1;
+    }
+
+
+
+    //--------------------------------------------------------
+    // IMPORTANT
+    //
+    // Only Template ROI is stored as the color reference.
+    //--------------------------------------------------------
+
+    info1.template_bgr =
+        bgr(
+            info1.template_roi)
+            .clone();
+
+
+
+    if (info1.template_bgr.empty())
+    {
+        info1.last_error =
+            "template image is empty";
+
+
+        return -1;
+    }
+
+
+
+    info1.template_valid =
+        true;
+
+
+    info1.roi_selection_valid =
+        true;
+
+
+    info1.pass =
+        true;
+
+
+
+    //--------------------------------------------------------
+    // Calibration display:
+    //
+    // Template ROI + Detection ROI
+    //--------------------------------------------------------
+
+    draw_calibration_rois(
+        OverlayImage,
+        info1);
+
+
+
+    cv::putText(
+        OverlayImage,
+        "COLOR CONTRAST CALIBRATED",
+        cv::Point(
+            25,
+            45),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.75,
+        cv::Scalar(
+            0,
+            255,
+            0),
+        2,
+        cv::LINE_AA);
+
+
+
+    return 1;
+}
+
+
+
+//============================================================
+// INFERENCE
+//============================================================
+
+double color_contrast_infer(
+        cv::Mat _img,
+        sv_vizbot_color_contrast_args& info1,
+        cv::Mat& OverlayImage)
+{
+    info1.last_error.clear();
+
+
+    info1.pass =
+        false;
+
+
+    info1.similarity =
+        0.0;
+
+
+
+    if (_img.empty())
+    {
+        info1.last_error =
+            "empty image";
+
+
+        return -1;
+    }
+
+
+
+    if (!info1.template_valid ||
+        info1.template_bgr.empty())
+    {
+        info1.last_error =
+            "color contrast template not calibrated";
+
+
+        return -1;
+    }
+
+
+
+    cv::Mat bgr =
+        make_bgr(
+            _img);
+
+
+
+    initialise_overlay(
+        bgr,
+        OverlayImage);
+
+
+
+    //--------------------------------------------------------
+    // Detection ROI comes from calibration.
+    //--------------------------------------------------------
+
+    info1.detection_roi =
+        clip_rect(
+            info1.detection_roi,
+            bgr.size());
+
+
+
+    if (info1.detection_roi.width <= 0 ||
+        info1.detection_roi.height <= 0)
+    {
+        info1.last_error =
+            "invalid detection ROI";
+
+
+        return -1;
+    }
+
+
+
+    //--------------------------------------------------------
+    // Current image detection area
+    //--------------------------------------------------------
+
+    cv::Mat detection_bgr =
+        bgr(
+            info1.detection_roi)
+            .clone();
+
+
+
+    //--------------------------------------------------------
+    // Compare:
+    //
+    // CALIBRATED TEMPLATE ROI
+    //
+    // against
+    //
+    // CURRENT DETECTION ROI
+    //--------------------------------------------------------
+
+    info1.similarity =
+        calculate_similarity(
+            info1.template_bgr,
+            detection_bgr,
+            info1.feature_type,
+            info1.brightness_enable);
+
+
+
+    //--------------------------------------------------------
+    // Sensitivity
+    //--------------------------------------------------------
+
+    info1.tolerance =
+        get_sensitivity_tolerance(
+            info1.sensitivity);
+
+
+
+    //--------------------------------------------------------
+    // PASS / FAIL
+    //--------------------------------------------------------
+
+    info1.pass =
+        (
+            info1.similarity +
+            info1.tolerance
+        )
+        >=
+        info1.min_score;
+
+
+
+    //--------------------------------------------------------
+    // IMPORTANT:
+    //
+    // Run mode only shows Detection ROI.
+    //
+    // Template ROI is NOT displayed.
+    //--------------------------------------------------------
+
+    draw_detection_roi(
+        OverlayImage,
+        info1);
+
+
+
+    //--------------------------------------------------------
+    // SCORE TEXT
+    //--------------------------------------------------------
+
+    char score_buf[100];
+
+
+    std::snprintf(
+        score_buf,
+        sizeof(score_buf),
+        "SCORE: %.2f%%",
+        info1.similarity);
+
+
+
+    //--------------------------------------------------------
+    // OK / NG
+    //--------------------------------------------------------
+
+    cv::putText(
+        OverlayImage,
+        info1.pass
+            ? "OK"
+            : "NG",
+        cv::Point(
+            25,
+            45),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.9,
+        info1.pass
+            ? cv::Scalar(
+                  0,
+                  255,
+                  0)
+            : cv::Scalar(
+                  0,
+                  0,
+                  255),
+        3,
+        cv::LINE_AA);
+
+
+
+    cv::putText(
+        OverlayImage,
+        score_buf,
+        cv::Point(
+            25,
+            85),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.7,
+        info1.pass
+            ? cv::Scalar(
+                  0,
+                  255,
+                  0)
+            : cv::Scalar(
+                  0,
+                  0,
+                  255),
+        2,
+        cv::LINE_AA);
+
+
+
+    return
+        info1.pass
+            ? 1
+            : -1;
+}
+
+
+
+//============================================================
+// DRAWN AREAS
+//
+// The donor read one ordered ToolROIsIn list, entry 0 the template and entry 1
+// the detection area. This project has no such member, so each comes from its
+// own named shape slot -- detection in slot 0, reference in slot 1, matching
+// the other colour features.
+//============================================================
+
+static cv::Rect rectOfShape(
+        const featureShape& sh,
+        const cv::Rect& frame)
+{
+    std::vector<cv::Point> pts;
+
+    pts.reserve(sh.points.size());
+
+    for (const cv::Point2f& p : sh.points)
+    {
+        pts.push_back(
+            cv::Point(
+                cvRound(p.x),
+                cvRound(p.y)));
+    }
+
+    return cv::boundingRect(pts) & frame;
+}
+
+
+static cv::Rect readSlotRect(
+        const features* ftri,
+        int slot,
+        const cv::Rect& frame)
+{
+    if (ftri == nullptr)
+        return cv::Rect();
+
+    for (const featureShape& sh : ftri->shapes)
+    {
+        if (sh.slot != slot || sh.points.empty())
+            continue;
+
+        if (sh.kind != SHAPE_RECT && sh.kind != SHAPE_ROTRECT)
+            continue;
+
+        const cv::Rect r = rectOfShape(sh, frame);
+
+        if (r.width > 0 && r.height > 0)
+            return r;   // one only, as the donor enforced
+    }
+
+    return cv::Rect();
+}
+
+
+/*
+ * One dropdown's selected text, or an empty string. A dropdown stores the
+ * chosen TEXT here, not an index; empty means a program saved before the
+ * control existed, for which the struct's own default is right.
+ */
+static QString dp(
+        const features* ftri,
+        size_t index)
+{
+    return (ftri && index < ftri->dParam.size())
+               ? ftri->dParam[index]
+               : QString();
+}
+
+
+
+//============================================================
+// CALLER
+//============================================================
+
+double color_contrast_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx)
+{
+    //--------------------------------------------------------
+    // rt is NOT used.
+    //
+    // The two rectangles come from the drawn shape slots.
+    //--------------------------------------------------------
+
+    (void)rt;
+
+    (void)camera_info1;
+
+
+
+    if (_img.empty() ||
+        ftri == nullptr)
+    {
+        decision =
+            false;
+
+
+        return -1;
+    }
+
+
+
+    //--------------------------------------------------------
+    // Get current archive
+    //--------------------------------------------------------
+
+    sv_vizbot_color_contrast_archive_struct*
+        program_info1_ptr =
+            nullptr;
+
+
+
+    get_current_program_info(
+        program_info1_ptr,
+        ftri,
+        is_calib,
+        frame_idx);
+
+
+
+    if (program_info1_ptr ==
+        nullptr)
+    {
+        decision =
+            false;
+
+
+        return -1;
+    }
+
+
+
+    sv_vizbot_color_contrast_args&
+        info1 =
+            program_info1_ptr->
+                sv_vizbot_color_contrast_info1;
+
+
+
+    //========================================================
+    // READ USER PARAMETERS
+    //========================================================
+
+
+    //--------------------------------------------------------
+    // cParam[0]
+    //
+    // Minimum Score
+    //--------------------------------------------------------
+
+    if (ftri->cParam.size() > 0)
+    {
+        info1.min_score =
+            clamp_double(
+                ftri->cParam[0],
+                0.0,
+                100.0);
+    }
+
+
+
+    /*
+     * The three dropdowns. The donor cast dParam straight to an int; here a
+     * dropdown holds the chosen text, so each is matched against the choices
+     * the xmlSnippet declares and turned into the donor's number.
+     */
+
+
+    //--------------------------------------------------------
+    // dParam[0]  Sensitivity   0 Low, 1 Medium, 2 High
+    //--------------------------------------------------------
+
+    const QString sens =
+        dp(ftri, 0);
+
+
+    if (!sens.isEmpty())
+    {
+        info1.sensitivity =
+            (sens == QLatin1String("Low"))  ? 0
+          : (sens == QLatin1String("High")) ? 2
+                                            : 1;
+    }
+
+
+
+    //--------------------------------------------------------
+    // dParam[1]  Feature Type  0 Histogram, 1 Chromatogram
+    //--------------------------------------------------------
+
+    const QString ftype =
+        dp(ftri, 1);
+
+
+    if (!ftype.isEmpty())
+    {
+        info1.feature_type =
+            (ftype == QLatin1String("Histogram Feature")) ? 0 : 1;
+    }
+
+
+
+    //--------------------------------------------------------
+    // dParam[2]  Brightness    0 Disable, 1 Enable
+    //--------------------------------------------------------
+
+    const QString bright =
+        dp(ftri, 2);
+
+
+    if (!bright.isEmpty())
+    {
+        info1.brightness_enable =
+            (bright == QLatin1String("Disable")) ? 0 : 1;
+    }
+
+
+
+    initialise_overlay(
+        _img,
+        OverlayImage);
+
+
+
+    double output_val =
+        -1;
+
+
+
+    const cv::Rect frame(
+        0,
+        0,
+        _img.cols,
+        _img.rows);
+
+
+
+    //========================================================
+    // CALIBRATION
+    //========================================================
+
+    if (is_calib)
+    {
+        //----------------------------------------------------
+        // Reset previous calibration
+        //----------------------------------------------------
+
+        info1.template_roi =
+            cv::Rect();
+
+
+        info1.detection_roi =
+            cv::Rect();
+
+
+        info1.template_bgr.release();
+
+
+        info1.template_valid =
+            false;
+
+
+        info1.roi_selection_valid =
+            false;
+
+
+
+        //----------------------------------------------------
+        // Slot 0 = DETECTION AREA
+        //----------------------------------------------------
+
+        const cv::Rect detect =
+            readSlotRect(ftri, 0, frame);
+
+
+
+        if (detect.width <= 0 ||
+            detect.height <= 0)
+        {
+            info1.last_error =
+                "Select Detection area first";
+
+
+            cv::putText(
+                OverlayImage,
+                info1.last_error,
+                cv::Point(
+                    25,
+                    45),
+                cv::FONT_HERSHEY_DUPLEX,
+                0.65,
+                cv::Scalar(
+                    0,
+                    0,
+                    255),
+                2,
+                cv::LINE_AA);
+
+
+            ftri->result =
+                QStringLiteral("Select Detection area first");
+
+
+
+            set_ftri_mparams_as_score(0.0, false, ftri, decision);
+
+
+
+            return 1;
+        }
+
+
+
+        info1.detection_roi =
+            detect;
+
+
+
+        //----------------------------------------------------
+        // Slot 1 = REFERENCE COLOUR
+        //----------------------------------------------------
+
+        const cv::Rect reference =
+            readSlotRect(ftri, 1, frame);
+
+
+
+        if (reference.width <= 0 ||
+            reference.height <= 0)
+        {
+            info1.last_error =
+                "Detection area selected. Select the Reference colour.";
+
+
+
+            draw_calibration_rois(
+                OverlayImage,
+                info1);
+
+
+
+            cv::putText(
+                OverlayImage,
+                info1.last_error,
+                cv::Point(
+                    25,
+                    45),
+                cv::FONT_HERSHEY_DUPLEX,
+                0.65,
+                cv::Scalar(
+                    0,
+                    0,
+                    255),
+                2,
+                cv::LINE_AA);
+
+
+            ftri->result =
+                QStringLiteral(
+                    "Detection area selected - select the Reference colour");
+
+
+
+            set_ftri_mparams_as_score(0.0, false, ftri, decision);
+
+
+
+            return 1;
+        }
+
+
+
+        info1.template_roi =
+            reference;
+
+
+
+        //----------------------------------------------------
+        // Calibrate
+        //----------------------------------------------------
+
+        output_val =
+            color_contrast_calib(
+                _img,
+                info1,
+                OverlayImage);
+    }
+
+
+
+    //========================================================
+    // INFERENCE / RUN MODE
+    //========================================================
+
+    else
+    {
+        const int camIdx =
+            clamp_int(
+                ftri->cam_id - 1,
+                0,
+                NoOfCamera_for_subprogram - 1);
+
+
+
+        const sv_vizbot_color_contrast_args&
+            calibInfo =
+                sv_vizbot_color_contrast_calib_archive_arr[
+                    camIdx]
+                    .sv_vizbot_color_contrast_info1;
+
+
+
+        //----------------------------------------------------
+        // Copy calibration information.
+        //
+        // IMPORTANT:
+        //
+        // Do NOT copy:
+        // sensitivity
+        // feature_type
+        // brightness_enable
+        // min_score
+        //
+        // because those are current UI parameters.
+        //----------------------------------------------------
+
+        info1.template_roi =
+            calibInfo.template_roi;
+
+
+        info1.template_bgr =
+            calibInfo.template_bgr.clone();
+
+
+        info1.template_valid =
+            calibInfo.template_valid;
+
+
+        info1.roi_selection_valid =
+            calibInfo.roi_selection_valid;
+
+
+
+        /*
+         * The detection area is geometry, not a captured reference, so it is
+         * read from the drawn shape -- which is saved with the program -- and
+         * only falls back to what calibration stored if nothing is drawn.
+         */
+        cv::Rect area =
+            readSlotRect(ftri, 0, frame);
+
+
+        if (area.width <= 0 ||
+            area.height <= 0)
+        {
+            area =
+                calibInfo.detection_roi & frame;
+        }
+
+
+
+        //----------------------------------------------------
+        // FIXTURE
+        //
+        // Only the detection area is carried onto the located part. The
+        // reference rectangle's PIXELS were copied at calibration and that
+        // copy is what every frame is compared against, so it is left alone.
+        //----------------------------------------------------
+
+        if (ftri->use_fixture)
+        {
+            if (!ftri->fixture_found)
+            {
+                if (fixture_binding::boundFixtureExists(ftri))
+                {
+                    /*
+                     * The part was looked for and not found. Comparing at the
+                     * taught position would score whatever happens to be there
+                     * against the reference. No defectCount here: the fixture
+                     * feature has already counted the miss.
+                     */
+                    cv::putText(
+                        OverlayImage,
+                        "Fixture not located - colour not compared",
+                        cv::Point(
+                            25,
+                            45),
+                        cv::FONT_HERSHEY_DUPLEX,
+                        0.7,
+                        cv::Scalar(
+                            0,
+                            0,
+                            255),
+                        2,
+                        cv::LINE_AA);
+
+
+                    ftri->result =
+                        QStringLiteral(
+                            "Fixture not located - not measured");
+
+
+                    set_ftri_mparams_as_score(0.0, false, ftri, decision);
+
+
+                    return 1;
+                }
+
+                // Fixture on but the program holds none: behave as if off.
+            }
+            else
+            {
+                const FixtureTransform t =
+                    fixture_binding::transformOf(ftri);
+
+
+                const cv::Rect moved =
+                    FixtureLocator::transformRect(t, area)
+                        .boundingRect() &
+                    frame;
+
+
+                if (moved.width > 0 &&
+                    moved.height > 0)
+                {
+                    area = moved;
+                }
+            }
+        }
+
+
+
+        info1.detection_roi =
+            area;
+
+
+
+        //----------------------------------------------------
+        // Run inspection
+        //----------------------------------------------------
+
+        output_val =
+            color_contrast_infer(
+                _img,
+                info1,
+                OverlayImage);
+    }
+
+
+
+    //========================================================
+    // ERROR OVERLAY
+    //========================================================
+
+    if (output_val < 0 &&
+        !info1.last_error.empty())
+    {
+        /*
+         * color_contrast_infer() returns before it draws anything when it
+         * cannot measure -- not calibrated, unusable ROI -- so the operator
+         * got a line of red text and no boxes, with no way to see WHERE it
+         * was looking. Draw the detection area here so the overlay always
+         * shows the area under judgement, whatever the outcome.
+         */
+        draw_detection_roi(
+            OverlayImage,
+            info1);
+
+
+        cv::putText(
+            OverlayImage,
+            "COLOR CONTRAST: " +
+                info1.last_error,
+            cv::Point(
+                25,
+                125),
+            cv::FONT_HERSHEY_DUPLEX,
+            0.65,
+            cv::Scalar(
+                0,
+                0,
+                255),
+            2,
+            cv::LINE_AA);
+    }
+
+
+
+    //========================================================
+    // FEATURE OUTPUT
+    //========================================================
+
+    /*
+     * A negative output_val means nothing could be compared, so there is no
+     * score to report and it is a failure whatever the threshold says.
+     */
+    if (output_val < 0)
+    {
+        set_ftri_mparams_as_score(0.0, false, ftri, decision);
+    }
+    else
+    {
+        set_ftri_mparams_as_score(
+            info1.similarity, info1.pass, ftri, decision);
+    }
+
+
+
+    return 1;
+}
+
+
+} // namespace ns_sv_vizbot_color_contrast

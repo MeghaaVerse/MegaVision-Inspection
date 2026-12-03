@@ -1,0 +1,225 @@
+#ifndef SV_VIZBOT_EDGE_COUNT_H
+#define SV_VIZBOT_EDGE_COUNT_H
+
+#include "programs_structures.h"
+
+namespace ns_sv_vizbot_edge_count
+{
+
+struct EdgeLine
+{
+    cv::Point2f p1;
+    cv::Point2f p2;
+    double length = 0.0;
+    double angle = 0.0;
+    double center_pos = 0.0;
+};
+
+struct sv_vizbot_edge_count_args
+{
+    // User parameters
+    int thresh_min = 150;
+    int thresh_max = 255;
+    bool reverse_range = false;
+    bool display = true;
+    int edge_mode = 0;           // 0 = AUTO, 1 = OUTER POLYGON EDGE, 2 = PARALLEL LINE EDGE
+    int quantity_max = 10;
+    int ok_edge_count = 6;
+    int min_edge_length = 35;
+
+    // Internal algorithm defaults
+    int morph_ksize = 5;
+    double approx_epsilon_factor = 0.018;
+    bool use_convex_hull = true;
+    double min_contour_area = 500.0;
+
+    int canny_low = 40;
+    int canny_high = 120;
+    int hough_threshold = 35;
+    int hough_min_line_len = 40;
+    int hough_max_gap = 12;
+    double expected_line_angle = 0.0;
+    double angle_tolerance = 8.0;
+    int merge_distance = 8;
+    bool extend_page_lines = true;
+    double polygon_area_ratio_for_auto = 0.08;
+
+    // ROI
+    cv::Rect roi;
+
+    // Runtime output
+    int edge_count = 0;
+    bool pass = false;
+    std::string last_error = "";
+};
+
+double edge_count_calib(
+        cv::Mat _img,
+        cv::Rect rt,
+        sv_vizbot_edge_count_args& info1,
+        cv::Mat& OverlayImage);
+
+double edge_count_infer(
+        cv::Mat _img,
+        cv::Rect rt,
+        sv_vizbot_edge_count_args& info1,
+        cv::Mat& OverlayImage);
+
+double edge_count_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx);
+
+double templatefn_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx);
+
+double sv_LH_RH_Seg_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx);
+
+extern std::string xmlSnippet;
+
+} // namespace ns_sv_vizbot_edge_count
+
+
+class sv_vizbot_edge_count
+{
+public:
+    sv_vizbot_edge_count()
+    {
+        sv_func_map.insert(std::make_pair(
+            "vizbot_edge_count",
+            &ns_sv_vizbot_edge_count::edge_count_caller));
+
+
+        ns_sv_vizbot_edge_count::xmlSnippet = R"(
+
+<Cam>
+
+<feature
+    name="vizbot_edge_count"
+    Type="vizbot_edge_count"
+    index="1"
+    Active="1"
+
+    widgetT1="0"
+    widgetT2="8"
+    widgetT3="0"
+    widgetT4="0"
+
+    Label1="Thresh Min"
+    cParam1="150"
+    cParamLL1="0"
+    cParamHL1="255"
+
+    Label2="Thresh Max"
+    cParam2="255"
+    cParamLL2="0"
+    cParamHL2="255"
+
+    Label3="Max Quantity"
+    cParam3="10"
+    cParamLL3="1"
+    cParamHL3="100"
+
+    Label4="OK Edge Count"
+    cParam4="6"
+    cParamLL4="1"
+    cParamHL4="100"
+
+    Label5="Min Edge Length"
+    cParam5="35"
+    cParamLL5="1"
+    cParamHL5="1000"
+
+    Label6="Reverse Range"
+    dParam1="0"
+    dParams1="2"
+    dParamNames1="No,Yes"
+    dParamVals1="0,1"
+
+    Label7="Display Debug"
+    dParam2="1"
+    dParams2="2"
+    dParamNames2="No,Yes"
+    dParamVals2="0,1"
+
+    Label8="Edge Mode"
+    dParam3="0"
+    dParams3="3"
+    dParamNames3="Auto,Outer Polygon,Parallel Lines"
+    dParamVals3="0,1,2"
+
+    Min="-1"
+    Max="1"
+    unit="bool"
+
+    ROI_x="0"
+    ROI_y="0"
+    ROI_W="1000"
+    ROI_H="1000"
+    DeltaX="0"
+    DeltaY="0"
+    ExactShapeROI="0"
+
+    interactionMode="4"
+
+    iParam1="0"
+    iParam2="0"
+    iParam3="0"
+    iParam4="0"
+    iParam5="0"
+    iParam6="0"
+
+    mParam1="0"
+    mParam2="0"
+    mParam3="0"
+    mParam4="0"
+    mParam5="0"
+    mParam6="0"
+/>
+
+</Cam>
+
+)";
+
+        sv_xml_map.insert(std::make_pair(
+            "vizbot_edge_count",
+            ns_sv_vizbot_edge_count::xmlSnippet));
+
+    }
+};
+
+static sv_vizbot_edge_count sv_vizbot_edge_count_dummy;
+
+struct sv_vizbot_edge_count_archive_struct
+{
+    ns_sv_vizbot_edge_count::sv_vizbot_edge_count_args
+        sv_vizbot_edge_count_info1;
+};
+
+extern sv_vizbot_edge_count_archive_struct
+    sv_vizbot_edge_count_calib_archive_arr[NoOfCamera_for_subprogram];
+
+extern sv_vizbot_edge_count_archive_struct
+    sv_vizbot_edge_count_infer_archive_arr[NoOfParts_for_subprogram];
+
+#endif // SV_VIZBOT_EDGE_COUNT_H

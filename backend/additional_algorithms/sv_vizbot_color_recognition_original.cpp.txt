@@ -1,0 +1,1357 @@
+#include "sv_vizbot_color_recognition.h"
+
+#include "vision/FixtureBinding.h"
+#include "vision/FixtureLocator.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <iostream>
+#include <vector>
+
+sv_vizbot_color_recognition_archive_struct
+    sv_vizbot_color_recognition_calib_archive_arr[NoOfCamera_for_subprogram];
+
+sv_vizbot_color_recognition_archive_struct
+    sv_vizbot_color_recognition_infer_archive_arr[NoOfParts_for_subprogram];
+
+namespace ns_sv_vizbot_color_recognition
+{
+
+std::string xmlSnippet;
+
+enum ftri_mode
+{
+    OUTPUT_MM = 1,
+    OUTPUT_PIX = 2,
+    OUTPUT_TRUE_FALSE = 3
+};
+
+static inline int clamp_int(int value, int low, int high)
+{
+    return std::max(low, std::min(value, high));
+}
+
+static inline cv::Rect clip_rect(const cv::Rect& r, const cv::Size& size)
+{
+    return r & cv::Rect(0, 0, size.width, size.height);
+}
+
+static cv::Mat make_bgr(const cv::Mat& image)
+{
+    if (image.empty())
+        return cv::Mat();
+
+    if (image.channels() == 3)
+        return image.clone();
+
+    cv::Mat bgr;
+    cv::cvtColor(image, bgr, cv::COLOR_GRAY2BGR);
+    return bgr;
+}
+
+static void initialise_overlay(const cv::Mat& image, cv::Mat& overlay)
+{
+    if (image.empty())
+        return;
+
+    if (overlay.empty() || overlay.size() != image.size())
+    {
+        if (image.channels() == 1)
+            cv::cvtColor(image, overlay, cv::COLOR_GRAY2BGR);
+        else
+            overlay = image.clone();
+
+        return;
+    }
+
+    if (overlay.channels() == 1)
+        cv::cvtColor(overlay, overlay, cv::COLOR_GRAY2BGR);
+}
+
+static double percentile(std::vector<float>& values, double fraction)
+{
+    if (values.empty())
+        return 0.0;
+
+    fraction = std::max(0.0, std::min(1.0, fraction));
+
+    const size_t index = static_cast<size_t>(
+        std::round(fraction * static_cast<double>(values.size() - 1)));
+
+    std::nth_element(values.begin(), values.begin() + index, values.end());
+    return values[index];
+}
+
+static inline float hue_difference(float h1, float h2)
+{
+    const float d = std::fabs(h1 - h2);
+    return std::min(d, 180.0f - d);
+}
+
+static cv::Scalar get_label_color(int index)
+{
+    static const cv::Scalar colors[MAX_LABEL_ROI_COUNT] =
+    {
+        cv::Scalar(255, 0, 255),
+        cv::Scalar(0, 255, 255),
+        cv::Scalar(255, 255, 0),
+        cv::Scalar(0, 255, 0)
+    };
+
+    return colors[clamp_int(index, 0, MAX_LABEL_ROI_COUNT - 1)];
+}
+
+static void draw_common_rois(
+        cv::Mat& overlay,
+        const sv_vizbot_color_recognition_args& info1,
+        bool show_template_rois)
+{
+    //--------------------------------------------------------
+    // Always draw Detection ROI
+    //--------------------------------------------------------
+    if (info1.detection_roi.width > 0 &&
+        info1.detection_roi.height > 0)
+    {
+        cv::rectangle(
+            overlay,
+            info1.detection_roi,
+            cv::Scalar(0, 165, 255),
+            info1.lt + 1,
+            cv::LINE_AA);
+
+        cv::putText(
+            overlay,
+            "DETECTION ROI",
+            cv::Point(
+                info1.detection_roi.x,
+                std::max(
+                    25,
+                    info1.detection_roi.y + 25)),
+            cv::FONT_HERSHEY_SIMPLEX,
+            0.65,
+            cv::Scalar(0, 165, 255),
+            2,
+            cv::LINE_AA);
+    }
+
+    //--------------------------------------------------------
+    // Do not draw template ROIs in run mode
+    //--------------------------------------------------------
+    if (!show_template_rois)
+        return;
+
+    //--------------------------------------------------------
+    // Draw Label1..Label4 only during calibration
+    //--------------------------------------------------------
+    for (int i = 0;
+         i < info1.active_label_count;
+         ++i)
+    {
+        const cv::Rect& r =
+            info1.template_rois[i];
+
+        if (r.width <= 0 ||
+            r.height <= 0)
+        {
+            continue;
+        }
+
+        const cv::Scalar color =
+            get_label_color(i);
+
+        cv::rectangle(
+            overlay,
+            r,
+            color,
+            info1.lt,
+            cv::LINE_AA);
+
+        cv::putText(
+            overlay,
+            "Label" +
+                std::to_string(i + 1),
+            cv::Point(
+                r.x,
+                std::max(
+                    25,
+                    r.y + 25)),
+            cv::FONT_HERSHEY_SIMPLEX,
+            0.6,
+            color,
+            2,
+            cv::LINE_AA);
+    }
+}
+
+static bool train_label_model(
+        const cv::Mat& bgr,
+        const cv::Rect& roi,
+        const std::string& name,
+        sv_vizbot_color_label_model& model,
+        std::string& error)
+{
+    const cv::Rect r = clip_rect(roi, bgr.size());
+
+    if (r.width <= 0 || r.height <= 0)
+    {
+        error = name + " template ROI is invalid";
+        return false;
+    }
+
+    cv::Mat hsv;
+    cv::cvtColor(bgr(r), hsv, cv::COLOR_BGR2HSV);
+
+    double sumCos = 0.0;
+    double sumSin = 0.0;
+
+    std::vector<float> satValues;
+    std::vector<float> valValues;
+
+    satValues.reserve(hsv.total());
+    valValues.reserve(hsv.total());
+
+    int validCount = 0;
+
+    for (int y = 0; y < hsv.rows; ++y)
+    {
+        const cv::Vec3b* row = hsv.ptr<cv::Vec3b>(y);
+
+        for (int x = 0; x < hsv.cols; ++x)
+        {
+            const cv::Vec3b p = row[x];
+
+            if (p[1] < 20 || p[2] < 20)
+                continue;
+
+            const double angle =
+                (static_cast<double>(p[0]) / 180.0) * 2.0 * CV_PI;
+
+            sumCos += std::cos(angle);
+            sumSin += std::sin(angle);
+
+            satValues.push_back(static_cast<float>(p[1]));
+            valValues.push_back(static_cast<float>(p[2]));
+
+            ++validCount;
+        }
+    }
+
+    if (validCount < 10)
+    {
+        error = name + " has insufficient color pixels";
+        return false;
+    }
+
+    double meanAngle = std::atan2(sumSin, sumCos);
+
+    if (meanAngle < 0.0)
+        meanAngle += 2.0 * CV_PI;
+
+    const float meanHue = static_cast<float>(
+        meanAngle * 180.0 / (2.0 * CV_PI));
+
+    std::vector<float> hueDistances;
+    hueDistances.reserve(validCount);
+
+    for (int y = 0; y < hsv.rows; ++y)
+    {
+        const cv::Vec3b* row = hsv.ptr<cv::Vec3b>(y);
+
+        for (int x = 0; x < hsv.cols; ++x)
+        {
+            const cv::Vec3b p = row[x];
+
+            if (p[1] < 20 || p[2] < 20)
+                continue;
+
+            hueDistances.push_back(
+                hue_difference(static_cast<float>(p[0]), meanHue));
+        }
+    }
+
+    std::vector<float> satCopy = satValues;
+    std::vector<float> valCopy = valValues;
+
+    const float medianS =
+        static_cast<float>(percentile(satCopy, 0.50));
+
+    const float medianV =
+        static_cast<float>(percentile(valCopy, 0.50));
+
+    std::vector<float> satDeviation;
+    std::vector<float> valDeviation;
+
+    satDeviation.reserve(satValues.size());
+    valDeviation.reserve(valValues.size());
+
+    for (size_t i = 0; i < satValues.size(); ++i)
+    {
+        satDeviation.push_back(std::fabs(satValues[i] - medianS));
+        valDeviation.push_back(std::fabs(valValues[i] - medianV));
+    }
+
+    model.name = name;
+    model.template_roi = r;
+
+    model.hsv_center = cv::Vec3f(
+        meanHue,
+        medianS,
+        medianV);
+
+    model.hsv_spread = cv::Vec3f(
+        std::max(2.0f,
+                 static_cast<float>(percentile(hueDistances, 0.90))),
+        std::max(10.0f,
+                 static_cast<float>(percentile(satDeviation, 0.90))),
+        std::max(10.0f,
+                 static_cast<float>(percentile(valDeviation, 0.90))));
+
+    model.valid = true;
+
+    return true;
+}
+
+static void sensitivity_tolerances(
+        const sv_vizbot_color_label_model& model,
+        int sensitivity,
+        float& hueTol,
+        float& satTol,
+        float& valTol)
+{
+    sensitivity =
+        clamp_int(
+            sensitivity,
+            0,
+            2);
+
+    // Low = strict
+    // Medium = normal
+    // High = slightly tolerant
+    const float factor =
+        (sensitivity == 0) ? 0.75f :
+        (sensitivity == 1) ? 1.00f :
+                             1.25f;
+
+    // Keep hue tolerance tight because green and yellow
+    // are relatively close on the HSV hue scale.
+    hueTol =
+        std::min(
+            12.0f,
+            std::max(
+                3.0f,
+                model.hsv_spread[0] * factor + 1.0f));
+
+    satTol =
+        std::min(
+            40.0f,
+            std::max(
+                12.0f,
+                model.hsv_spread[1] * factor + 4.0f));
+
+    valTol =
+        std::min(
+            55.0f,
+            std::max(
+                15.0f,
+                model.hsv_spread[2] * factor + 5.0f));
+}
+
+static cv::Mat make_label_mask(
+        const cv::Mat& hsv,
+        const sv_vizbot_color_label_model& model,
+        int sensitivity)
+{
+    float hueTol = 0.0f;
+    float satTol = 0.0f;
+    float valTol = 0.0f;
+
+    sensitivity_tolerances(
+        model,
+        sensitivity,
+        hueTol,
+        satTol,
+        valTol);
+
+    cv::Mat mask(
+        hsv.size(),
+        CV_8UC1,
+        cv::Scalar(0));
+
+    for (int y = 0;
+         y < hsv.rows;
+         ++y)
+    {
+        const cv::Vec3b* src =
+            hsv.ptr<cv::Vec3b>(y);
+
+        uchar* dst =
+            mask.ptr<uchar>(y);
+
+        for (int x = 0;
+             x < hsv.cols;
+             ++x)
+        {
+            const cv::Vec3b p =
+                src[x];
+
+            //------------------------------------------------
+            // Ignore grey, white, dark and weak-color pixels.
+            //------------------------------------------------
+            if (p[1] < 45 ||
+                p[2] < 25)
+            {
+                dst[x] = 0;
+                continue;
+            }
+
+            const float hDiff =
+                hue_difference(
+                    static_cast<float>(p[0]),
+                    model.hsv_center[0]);
+
+            const float sDiff =
+                std::fabs(
+                    static_cast<float>(p[1]) -
+                    model.hsv_center[1]);
+
+            const float vDiff =
+                std::fabs(
+                    static_cast<float>(p[2]) -
+                    model.hsv_center[2]);
+
+            const bool hueOK =
+                hDiff <= hueTol;
+
+            const bool satOK =
+                sDiff <= satTol;
+
+            const bool valOK =
+                vDiff <= valTol;
+
+            dst[x] =
+                (hueOK &&
+                 satOK &&
+                 valOK)
+                    ? 255
+                    : 0;
+        }
+    }
+
+    //--------------------------------------------------------
+    // Remove isolated matching noise.
+    //--------------------------------------------------------
+    cv::Mat kernel =
+        cv::getStructuringElement(
+            cv::MORPH_ELLIPSE,
+            cv::Size(3, 3));
+
+    cv::morphologyEx(
+        mask,
+        mask,
+        cv::MORPH_OPEN,
+        kernel);
+
+    cv::morphologyEx(
+        mask,
+        mask,
+        cv::MORPH_CLOSE,
+        kernel);
+
+    return mask;
+}
+
+
+static int set_ftri_mparams_as_true_false(
+        double output_val,
+        features* ftri,
+        bool& decision,
+        bool is_calib)
+{
+    (void)is_calib;
+
+    while (ftri->mParam.size() < 2)
+        ftri->mParam.push_back(0.0);
+
+    ftri->mParam[0] = output_val;
+    ftri->mParam[1] = output_val;
+
+    if (output_val <= 0)
+    {
+        ftri->decision = false;
+        decision = false;
+        ftri->defectCount++;
+    }
+    else
+    {
+        ftri->decision = true;
+    }
+
+    return 1;
+}
+
+static int set_ftri_mparams(
+        double output_val,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int mode)
+{
+    (void)mode;
+
+    return set_ftri_mparams_as_true_false(
+        output_val,
+        ftri,
+        decision,
+        is_calib);
+}
+
+static void get_current_program_info(
+        sv_vizbot_color_recognition_archive_struct*& info1_out,
+        features* ftri,
+        bool is_calib,
+        int frame_idx)
+{
+    if (is_calib)
+    {
+        const int idx = clamp_int(
+            ftri->cam_id - 1,
+            0,
+            NoOfCamera_for_subprogram - 1);
+
+        info1_out =
+            &sv_vizbot_color_recognition_calib_archive_arr[idx];
+    }
+    else
+    {
+        const int idx = clamp_int(
+            frame_idx,
+            0,
+            NoOfParts_for_subprogram - 1);
+
+        info1_out =
+            &sv_vizbot_color_recognition_infer_archive_arr[idx];
+    }
+}
+
+
+
+double color_recognition_calib(
+        cv::Mat _img,
+        sv_vizbot_color_recognition_args& info1,
+        cv::Mat& OverlayImage)
+{
+    info1.last_error.clear();
+    info1.template_valid = false;
+    info1.pass = false;
+    info1.best_label_index = -1;
+    info1.best_score = 0.0;
+
+    if (_img.empty())
+    {
+        info1.last_error = "empty image";
+        return -1;
+    }
+
+    cv::Mat bgr = make_bgr(_img);
+
+    initialise_overlay(
+        bgr,
+        OverlayImage);
+
+    //--------------------------------------------------------
+    // Validate Detection ROI
+    //--------------------------------------------------------
+
+    info1.detection_roi =
+        clip_rect(
+            info1.detection_roi,
+            bgr.size());
+
+    if (info1.detection_roi.width <= 0 ||
+        info1.detection_roi.height <= 0)
+    {
+        info1.last_error =
+            "invalid detection ROI";
+
+        return -1;
+    }
+
+    //--------------------------------------------------------
+    // Validate number of selected label ROIs
+    //--------------------------------------------------------
+
+    info1.active_label_count =
+        clamp_int(
+            info1.active_label_count,
+            0,
+            MAX_LABEL_ROI_COUNT);
+
+    if (info1.active_label_count <= 0)
+    {
+        info1.last_error =
+            "select at least one label ROI";
+
+        draw_common_rois(
+            OverlayImage,
+            info1,
+            true);
+
+        return -1;
+    }
+
+    //--------------------------------------------------------
+    // Reset runtime values and unused label models
+    //--------------------------------------------------------
+
+    for (int i = 0;
+         i < MAX_LABEL_ROI_COUNT;
+         ++i)
+    {
+        info1.label_scores[i] =
+            0.0;
+
+        if (i >= info1.active_label_count)
+        {
+            info1.template_rois[i] =
+                cv::Rect();
+
+            info1.labels[i] =
+                sv_vizbot_color_label_model();
+        }
+    }
+
+    //--------------------------------------------------------
+    // Train each selected label ROI
+    //--------------------------------------------------------
+
+    for (int i = 0;
+         i < info1.active_label_count;
+         ++i)
+    {
+        info1.template_rois[i] =
+            clip_rect(
+                info1.template_rois[i],
+                bgr.size());
+
+        if (info1.template_rois[i].width <= 0 ||
+            info1.template_rois[i].height <= 0)
+        {
+            info1.last_error =
+                "Label" +
+                std::to_string(i + 1) +
+                " template ROI is invalid";
+
+            draw_common_rois(
+                OverlayImage,
+                info1,
+                true);
+
+            return -1;
+        }
+
+        info1.labels[i] =
+            sv_vizbot_color_label_model();
+
+        if (!train_label_model(
+                bgr,
+                info1.template_rois[i],
+                "Label" +
+                    std::to_string(i + 1),
+                info1.labels[i],
+                info1.last_error))
+        {
+            draw_common_rois(
+                OverlayImage,
+                info1,
+                true);
+
+            cv::putText(
+                OverlayImage,
+                info1.last_error,
+                cv::Point(25, 85),
+                cv::FONT_HERSHEY_DUPLEX,
+                0.65,
+                cv::Scalar(0, 0, 255),
+                2,
+                cv::LINE_AA);
+
+            return -1;
+        }
+    }
+
+    //--------------------------------------------------------
+    // Calibration successful
+    //--------------------------------------------------------
+
+    info1.template_valid =
+        true;
+
+    info1.pass =
+        true;
+
+    info1.best_score =
+        100.0;
+
+    //--------------------------------------------------------
+    // Calibration mode displays detection + template ROIs
+    //--------------------------------------------------------
+
+    draw_common_rois(
+        OverlayImage,
+        info1,
+        true);
+
+    cv::putText(
+        OverlayImage,
+        std::to_string(
+            info1.active_label_count) +
+            " COLOR LABEL(S) CALIBRATED",
+        cv::Point(25, 45),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.75,
+        cv::Scalar(0, 255, 0),
+        2,
+        cv::LINE_AA);
+
+    return 1;
+}
+
+
+double color_recognition_infer(
+        cv::Mat _img,
+        sv_vizbot_color_recognition_args& info1,
+        cv::Mat& OverlayImage)
+{
+    info1.last_error.clear();
+    info1.pass = false;
+    info1.best_label_index = -1;
+    info1.best_score = 0.0;
+
+    if (_img.empty())
+    {
+        info1.last_error =
+            "empty image";
+
+        return -1;
+    }
+
+    if (!info1.template_valid ||
+        info1.active_label_count <= 0)
+    {
+        info1.last_error =
+            "color template not calibrated";
+
+        return -1;
+    }
+
+    cv::Mat bgr =
+        make_bgr(_img);
+
+    initialise_overlay(
+        bgr,
+        OverlayImage);
+
+    info1.detection_roi =
+        clip_rect(
+            info1.detection_roi,
+            bgr.size());
+
+    if (info1.detection_roi.width <= 0 ||
+        info1.detection_roi.height <= 0)
+    {
+        info1.last_error =
+            "invalid detection ROI";
+
+        return -1;
+    }
+
+    cv::Mat hsv;
+
+    cv::cvtColor(
+        bgr(info1.detection_roi),
+        hsv,
+        cv::COLOR_BGR2HSV);
+
+    const double roiArea =
+        static_cast<double>(
+            hsv.total());
+
+    cv::Mat bestMask;
+
+    for (int i = 0;
+         i < MAX_LABEL_ROI_COUNT;
+         ++i)
+    {
+        info1.label_scores[i] =
+            0.0;
+    }
+
+    for (int i = 0;
+         i < info1.active_label_count;
+         ++i)
+    {
+        if (!info1.labels[i].valid)
+            continue;
+
+        cv::Mat mask =
+            make_label_mask(
+                hsv,
+                info1.labels[i],
+                info1.sensitivity);
+
+        const double score =
+            roiArea > 0.0
+                ? 100.0 *
+                  static_cast<double>(
+                      cv::countNonZero(mask)) /
+                  roiArea
+                : 0.0;
+
+        info1.label_scores[i] =
+            score;
+
+        if (score >
+            info1.best_score)
+        {
+            info1.best_score =
+                score;
+
+            info1.best_label_index =
+                i;
+
+            bestMask =
+                mask;
+        }
+    }
+
+    if (info1.judgeType == 0)
+    {
+        info1.pass =
+            info1.best_label_index >= 0 &&
+            info1.best_score >=
+                info1.min_score;
+    }
+    else
+    {
+        const int expected =
+            clamp_int(
+                info1.category,
+                0,
+                info1.active_label_count - 1);
+
+        info1.pass =
+            info1.best_label_index ==
+                expected &&
+            info1.label_scores[expected] >=
+                info1.min_score;
+    }
+
+    //--------------------------------------------------------
+    // Run mode:
+    // show only Detection ROI
+    //--------------------------------------------------------
+    draw_common_rois(
+        OverlayImage,
+        info1,
+        false);
+
+    //--------------------------------------------------------
+    // Tint detected pixels only inside Detection ROI
+    //--------------------------------------------------------
+    if (!bestMask.empty())
+    {
+        cv::Mat overlayROI =
+            OverlayImage(
+                info1.detection_roi);
+
+        cv::Mat tint(
+            overlayROI.size(),
+            overlayROI.type(),
+            cv::Scalar(0, 255, 0));
+
+        cv::Mat blended;
+
+        cv::addWeighted(
+            overlayROI,
+            0.65,
+            tint,
+            0.35,
+            0.0,
+            blended);
+
+        blended.copyTo(
+            overlayROI,
+            bestMask);
+    }
+
+    const std::string bestLabel =
+        info1.best_label_index >= 0
+            ? "Label" +
+              std::to_string(
+                  info1.best_label_index + 1)
+            : "Unknown";
+
+    char scoreText[128];
+
+    std::snprintf(
+        scoreText,
+        sizeof(scoreText),
+        "BEST: %s SCORE: %.1f%%",
+        bestLabel.c_str(),
+        info1.best_score);
+
+    cv::putText(
+        OverlayImage,
+        scoreText,
+        cv::Point(25, 45),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.7,
+        cv::Scalar(255, 255, 0),
+        2,
+        cv::LINE_AA);
+
+    cv::putText(
+        OverlayImage,
+        info1.pass
+            ? "OK"
+            : "NG",
+        cv::Point(25, 85),
+        cv::FONT_HERSHEY_DUPLEX,
+        0.9,
+        info1.pass
+            ? cv::Scalar(0, 255, 0)
+            : cv::Scalar(0, 0, 255),
+        3,
+        cv::LINE_AA);
+
+    return info1.pass
+        ? 1
+        : -1;
+}
+
+
+//============================================================
+// DRAWN AREAS
+//============================================================
+//
+// The donor read one ordered ToolROIsIn list: entry 0 the detection area,
+// entries 1..4 the label samples. This project has no such member, and an
+// ordering convention the operator has to remember is worse than two named
+// tools, so each comes from its own shape slot.
+//
+//============================================================
+
+static cv::Rect rectOfShape(
+        const featureShape& sh,
+        const cv::Rect& frame)
+{
+    std::vector<cv::Point> pts;
+
+    pts.reserve(sh.points.size());
+
+    for (const cv::Point2f& p : sh.points)
+    {
+        pts.push_back(
+            cv::Point(
+                cvRound(p.x),
+                cvRound(p.y)));
+    }
+
+    return cv::boundingRect(pts) & frame;
+}
+
+
+static cv::Rect readDetectionArea(
+        const features* ftri,
+        const cv::Rect& frame)
+{
+    if (ftri == nullptr)
+        return cv::Rect();
+
+    for (const featureShape& sh : ftri->shapes)
+    {
+        if (sh.slot != 0 || sh.points.empty())
+            continue;
+
+        if (sh.kind != SHAPE_RECT && sh.kind != SHAPE_ROTRECT)
+            continue;
+
+        const cv::Rect r = rectOfShape(sh, frame);
+
+        if (r.width > 0 && r.height > 0)
+            return r;   // one only, as the donor enforced
+    }
+
+    return cv::Rect();
+}
+
+
+static int readLabelAreas(
+        const features* ftri,
+        const cv::Rect& frame,
+        cv::Rect out[MAX_LABEL_ROI_COUNT])
+{
+    int count = 0;
+
+    if (ftri == nullptr)
+        return 0;
+
+    for (const featureShape& sh : ftri->shapes)
+    {
+        if (count >= MAX_LABEL_ROI_COUNT)
+            break;
+
+        if (sh.slot != 1 || sh.points.empty())
+            continue;
+
+        if (sh.kind != SHAPE_RECT && sh.kind != SHAPE_ROTRECT)
+            continue;
+
+        const cv::Rect r = rectOfShape(sh, frame);
+
+        if (r.width > 0 && r.height > 0)
+            out[count++] = r;
+    }
+
+    return count;
+}
+
+
+/*
+ * One dropdown's selected text, or an empty string. A dropdown stores the
+ * chosen TEXT here, not an index; empty means a program saved before the
+ * control existed, for which the struct's own default is right.
+ */
+static QString dp(
+        const features* ftri,
+        size_t index)
+{
+    return (ftri && index < ftri->dParam.size())
+               ? ftri->dParam[index]
+               : QString();
+}
+
+
+double color_recognition_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx)
+{
+    (void)rt;
+    (void)camera_info1;
+
+    if (_img.empty() || ftri == nullptr)
+    {
+        decision = false;
+        return -1;
+    }
+
+    sv_vizbot_color_recognition_archive_struct*
+        program_info1_ptr = nullptr;
+
+    get_current_program_info(
+        program_info1_ptr,
+        ftri,
+        is_calib,
+        frame_idx);
+
+    if (program_info1_ptr == nullptr)
+    {
+        decision = false;
+        return -1;
+    }
+
+    sv_vizbot_color_recognition_args& info1 =
+        program_info1_ptr->sv_vizbot_color_recognition_info1;
+
+    if (ftri->cParam.size() > 0)
+        info1.min_score =
+            clamp_int(static_cast<int>(ftri->cParam[0]), 0, 100);
+
+    if (ftri->cParam.size() > 1)
+        info1.lt =
+            std::max(1, static_cast<int>(ftri->cParam[1]));
+
+    /*
+     * The three dropdowns. The donor cast dParam straight to an int; here a
+     * dropdown holds the chosen text, so each is matched against the choices
+     * the xmlSnippet declares and turned into the donor's number.
+     */
+
+    const QString sens = dp(ftri, 0);
+
+    if (!sens.isEmpty())
+        info1.sensitivity =
+            (sens == QLatin1String("Low"))    ? 0
+          : (sens == QLatin1String("Medium")) ? 1
+                                              : 2;
+
+    const QString judge = dp(ftri, 1);
+
+    if (!judge.isEmpty())
+        info1.judgeType =
+            (judge == QLatin1String("Category Judge")) ? 1 : 0;
+
+    const QString cat = dp(ftri, 2);
+
+    if (!cat.isEmpty())
+        info1.category =
+            (cat == QLatin1String("Label2")) ? 1
+          : (cat == QLatin1String("Label3")) ? 2
+          : (cat == QLatin1String("Label4")) ? 3
+                                             : 0;
+
+    initialise_overlay(_img, OverlayImage);
+
+    double output_val = -1;
+
+    const cv::Rect frame(
+        0,
+        0,
+        _img.cols,
+        _img.rows);
+
+    if (is_calib)
+    {
+        //----------------------------------------------------
+        // Both areas come from the drawn shapes.
+        //----------------------------------------------------
+
+        info1.detection_roi = cv::Rect();
+        info1.active_label_count = 0;
+
+        for (int i = 0; i < MAX_LABEL_ROI_COUNT; ++i)
+        {
+            info1.template_rois[i] = cv::Rect();
+            info1.labels[i] = sv_vizbot_color_label_model();
+        }
+
+        const cv::Rect area = readDetectionArea(ftri, frame);
+
+        if (area.width <= 0 || area.height <= 0)
+        {
+            info1.last_error =
+                "Select detection ROI first";
+
+            cv::putText(
+                OverlayImage,
+                info1.last_error,
+                cv::Point(25, 40),
+                cv::FONT_HERSHEY_DUPLEX,
+                0.65,
+                cv::Scalar(0, 0, 255),
+                2,
+                cv::LINE_AA);
+
+            ftri->result =
+                QStringLiteral("Select detection ROI first");
+
+            set_ftri_mparams(
+                -1,
+                ftri,
+                decision,
+                is_calib,
+                OUTPUT_TRUE_FALSE);
+
+            return 1;
+        }
+
+        info1.detection_roi = area;
+
+        cv::Rect labels[MAX_LABEL_ROI_COUNT];
+
+        const int labelCount =
+            readLabelAreas(ftri, frame, labels);
+
+        if (labelCount <= 0)
+        {
+            info1.last_error =
+                "Detection ROI selected. Select Label1 ROI.";
+
+            draw_common_rois(
+                OverlayImage,
+                info1,
+                true);
+
+            cv::putText(
+                OverlayImage,
+                info1.last_error,
+                cv::Point(25, 40),
+                cv::FONT_HERSHEY_DUPLEX,
+                0.65,
+                cv::Scalar(0, 0, 255),
+                2,
+                cv::LINE_AA);
+
+            ftri->result =
+                QStringLiteral(
+                    "Detection ROI selected - select a Label colour");
+
+            set_ftri_mparams(
+                -1,
+                ftri,
+                decision,
+                is_calib,
+                OUTPUT_TRUE_FALSE);
+
+            return 1;
+        }
+
+        info1.active_label_count = labelCount;
+
+        for (int i = 0; i < labelCount; ++i)
+            info1.template_rois[i] = labels[i];
+
+        output_val =
+            color_recognition_calib(
+                _img,
+                info1,
+                OverlayImage);
+    }
+    else
+    {
+        //----------------------------------------------------
+        // The trained colour models come from calibration --
+        // they are computed from pixels and cannot be rebuilt
+        // from the saved program.
+        //----------------------------------------------------
+
+        const int camIdx =
+            clamp_int(
+                ftri->cam_id - 1,
+                0,
+                NoOfCamera_for_subprogram - 1);
+
+        const sv_vizbot_color_recognition_args& calibInfo =
+            sv_vizbot_color_recognition_calib_archive_arr[camIdx]
+                .sv_vizbot_color_recognition_info1;
+
+        info1.template_valid = calibInfo.template_valid;
+        info1.active_label_count = calibInfo.active_label_count;
+
+        for (int i = 0; i < MAX_LABEL_ROI_COUNT; ++i)
+        {
+            info1.labels[i] = calibInfo.labels[i];
+            info1.template_rois[i] = calibInfo.template_rois[i];
+        }
+
+        /*
+         * The detection area is geometry, not a trained model, so it is read
+         * from the drawn shape -- which is saved with the program -- and only
+         * falls back to what calibration stored if nothing is drawn.
+         */
+        cv::Rect area = readDetectionArea(ftri, frame);
+
+        if (area.width <= 0 || area.height <= 0)
+            area = calibInfo.detection_roi & frame;
+
+        //----------------------------------------------------
+        // FIXTURE
+        //
+        // Only the detection area is carried onto the located part. The label
+        // rectangles are colour samples read once at calibration, not
+        // positions measured every frame, so they are left alone.
+        //----------------------------------------------------
+
+        if (ftri->use_fixture)
+        {
+            if (!ftri->fixture_found)
+            {
+                if (fixture_binding::boundFixtureExists(ftri))
+                {
+                    /*
+                     * The part was looked for and not found. Scoring colours at
+                     * the taught position would report whatever happens to be
+                     * there as the part's colour. No defectCount here: the
+                     * fixture feature has already counted the miss.
+                     */
+                    cv::putText(
+                        OverlayImage,
+                        "Fixture not located - colour not recognised",
+                        cv::Point(25, 45),
+                        cv::FONT_HERSHEY_DUPLEX,
+                        0.7,
+                        cv::Scalar(0, 0, 255),
+                        2,
+                        cv::LINE_AA);
+
+                    ftri->result =
+                        QStringLiteral(
+                            "Fixture not located - not measured");
+
+                    set_ftri_mparams(
+                        -1,
+                        ftri,
+                        decision,
+                        is_calib,
+                        OUTPUT_TRUE_FALSE);
+
+                    return 1;
+                }
+
+                // Fixture on but the program holds none: behave as if off.
+            }
+            else
+            {
+                const FixtureTransform t =
+                    fixture_binding::transformOf(ftri);
+
+                const cv::Rect moved =
+                    FixtureLocator::transformRect(t, area)
+                        .boundingRect() &
+                    frame;
+
+                if (moved.width > 0 && moved.height > 0)
+                    area = moved;
+            }
+        }
+
+        info1.detection_roi = area;
+
+        if (info1.active_label_count > 0)
+        {
+            info1.category =
+                clamp_int(
+                    info1.category,
+                    0,
+                    info1.active_label_count - 1);
+        }
+
+        output_val =
+            color_recognition_infer(
+                _img,
+                info1,
+                OverlayImage);
+    }
+
+    if (output_val < 0 &&
+        !info1.last_error.empty())
+    {
+        cv::putText(
+            OverlayImage,
+            "COLOR RECOGNITION: " + info1.last_error,
+            cv::Point(25, 125),
+            cv::FONT_HERSHEY_DUPLEX,
+            0.65,
+            cv::Scalar(0, 0, 255),
+            2,
+            cv::LINE_AA);
+    }
+
+    set_ftri_mparams(
+        output_val,
+        ftri,
+        decision,
+        is_calib,
+        OUTPUT_TRUE_FALSE);
+
+    return 1;
+}
+
+} // namespace ns_sv_vizbot_color_recognition

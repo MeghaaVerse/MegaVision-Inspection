@@ -1,0 +1,161 @@
+#ifndef SV_TEMPLATE_MATCH_H
+#define SV_TEMPLATE_MATCH_H
+
+#include "programs_structures.h"
+
+/*
+ * Template match: a FIXTURE CONSUMER, and the reference for how any algorithm
+ * consumes a fixture.
+ *
+ * It learns a patch (the "Template area", a rotatable box drawn anywhere on the
+ * part) from a base frame, then on every frame scores that patch against the
+ * SAME region of the part -- wherever the part has since moved to.
+ *
+ * ---- What makes it a consumer -------------------------------------------
+ *
+ * It runs NO part detection of its own. The fixture already located the part
+ * once for this frame; InspectionCoordinator published that transform onto
+ * this feature before it ran. All this plugin does is:
+ *
+ *     1. read ftri->fixture_found / ftri->fixture_matrix
+ *     2. rebuild the FixtureTransform from them
+ *     3. hand it to TemplateMatchTool::run(), which maps the taught template
+ *        box through it with transformRotatedRect()
+ *
+ * That is the whole contract. Adding a fixture to any other algorithm is the
+ * same three steps -- see the block comment in the .cpp.
+ *
+ * ---- Fixture OFF, or fixture not found ----------------------------------
+ *
+ * Falls back to an IDENTITY transform, which means "compare at the taught
+ * position" -- exactly what the tool did before fixtures existed. Never
+ * auto-fails: the fixture feature itself already fails the part when it
+ * cannot locate it, so failing here too would just double-count.
+ *
+ * ---- Teach order ---------------------------------------------------------
+ *
+ * Teach the FIXTURE first, then teach this feature on the SAME frame. Both
+ * store base-image coordinates, and the fixture's transform is defined
+ * relative to its own reference frame; teaching them on different part poses
+ * makes the two disagree.
+ */
+
+#include "vision/FixtureBinding.h"
+#include "vision/FixtureLocator.h"
+#include "vision/TemplateMatchTool.h"
+
+namespace ns_sv_template_match {
+
+struct sv_template_match_args {
+    /*
+     * Local alignment tolerance in pixels, NOT a re-detection search. It
+     * absorbs sub-pixel error in the fixture transform. Too large and a
+     * locally-similar spot elsewhere can score well -- the donor measured a
+     * genuine match drifting 13.4px off the real feature at 12, fixed at 4,
+     * while a different validated fixture needed the slack. So it is per-setup
+     * and belongs in the UI rather than in a global default.
+     */
+    int searchMarginPx = 12;
+
+    double lastScore = 0.0;
+};
+
+double sv_template_match_caller(cv::Mat _img, cv::Rect rt,
+                                common_variables1_args& camera_info1,
+                                cv::Mat& OverlayImage,
+                                features* ftri, bool& decision,
+                                bool is_calib, int frame_idx);
+
+// Scores the taught patch under a candidate fixture pose without touching the
+// feature's result -- how the fixture settles a 180-degree flip.
+fixture_binding::OrientationScore sv_template_match_orientation_score(
+    const cv::Mat& img, features* ftri, const FixtureTransform& t);
+
+extern string xmlSnippet;
+
+}
+
+class sv_template_match {
+public:
+    sv_template_match(){
+        sv_func_map.insert(make_pair("template_match",
+                                     &ns_sv_template_match::sv_template_match_caller));
+        // Draws its own box where the template is now -- see sv_draws_own_roi.
+        sv_draws_own_roi.insert("template_match");
+        // Judges its fixture's 180-degree ambiguity, as the standalone's
+        // Template Matching tool does -- see fixture_binding::orientationScore.
+        fixture_binding::registerOrientationScorer(
+            QStringLiteral("template_match"),
+            &ns_sv_template_match::sv_template_match_orientation_score);
+
+        /*
+         * One slider and one shape, and both do something -- the score band is
+         * the feature's own Min/Max, so no separate threshold widget is
+         * declared that would only duplicate it.
+         *
+         * sKind 2 is a ROTATABLE rect: the template is drawn over a marking
+         * that is not necessarily square to the camera, and the tool extracts
+         * the patch upright at the box's own angle.
+         *
+         * UseFixture defaults to 1 because this tool is only interesting with
+         * a fixture; it still runs correctly with it switched off.
+         */
+        ns_sv_template_match::xmlSnippet = R"XML(
+
+<Cam>
+
+<feature
+  name="template_match"
+  Type="template_match"
+  index="1"
+  Active="1"
+
+  widgetT2="1"
+  widgetT11="1"
+
+  Max="100"
+  Min="70"
+  unit="score"
+
+  Label1="Alignment tolerance (px)"
+  cParam1="12"  cParamLL1="0"  cParamHL1="64"
+
+  sKind1="2" sLabel1="Template area (rotatable)" sMax1="1" sPointMax1="0"
+
+  iParam1="0"
+  iParam2="0"
+  iParam3="0"
+  iParam4="0"
+  iParam5="0"
+  iParam6="0"
+
+  mParam1="0"
+  mParam2="0"
+  mParam3="0"
+  mParam4="0"
+  mParam5="0"
+  mParam6="0"
+
+  ROI_x="200"
+  ROI_y="200"
+  ROI_W="200"
+  ROI_H="150"
+  DeltaX="0"
+  DeltaY="0"
+  ExactShapeROI="0"
+
+  UseFixture="1"
+  FixtureRef=""
+
+/>
+
+</Cam>
+
+)XML";
+        sv_xml_map.insert(make_pair("sv_template_match",
+                                    ns_sv_template_match::xmlSnippet));
+    }
+};
+static sv_template_match sv_template_match_dummy;
+
+#endif // SV_TEMPLATE_MATCH_H

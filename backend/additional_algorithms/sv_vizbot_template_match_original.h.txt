@@ -1,0 +1,218 @@
+#ifndef SV_VIZBOT_TEMPLATE_MATCH_H
+#define SV_VIZBOT_TEMPLATE_MATCH_H
+
+#include "programs_structures.h"
+
+namespace ns_sv_vizbot_template_match
+{
+
+struct sv_shape_descriptor
+{
+    double area = 0.0;
+    double perimeter = 0.0;
+    double circularity = 0.0;
+    double extent = 0.0;
+    double solidity = 0.0;
+    double aspect_ratio = 0.0;
+    int vertices = 0;
+};
+
+struct sv_vizbot_template_match_args
+{
+    // User parameters & Thresholds
+    double min_outer_score = 85.0; // Percentage 0..100
+    double min_inner_score = 85.0; // Percentage 0..100
+    int lt = 2;                     // Overlay line thickness
+    bool display = true;
+
+    int edge_blur_kernel = 3;
+    double canny_low = 50.0;
+    double canny_high = 150.0;
+
+    int outer_close_kernel = 7;
+    int outer_close_iterations = 2;
+    int outer_dilate_kernel = 3;
+    int outer_dilate_iterations = 1;
+
+    int inner_close_kernel = 3;
+    int inner_close_iterations = 1;
+    double min_inner_contour_area = 50.0;
+    int inner_search_margin = 30;
+
+    double hu_distance_scale = 12.0;
+    double polygon_epsilon_ratio = 0.02;
+
+    // Weights (sum to ~1.0)
+    double weight_hu = 0.35;
+    double weight_circularity = 0.20;
+    double weight_extent = 0.15;
+    double weight_aspect = 0.10;
+    double weight_solidity = 0.10;
+    double weight_vertices = 0.10;
+
+    // Calibration data
+    cv::Rect outer_roi = cv::Rect();
+    cv::Rect inner_roi = cv::Rect();
+    std::vector<cv::Point> templateOuterContour;
+    cv::Rect templateOuterRect;
+    std::vector<cv::Point> templateInnerContour;
+    cv::Rect templateInnerRect;
+    bool template_valid = false;
+
+    // Runtime output
+    double outer_score = 0.0;
+    double inner_score = 0.0;
+    bool outer_ok = false;
+    bool inner_ok = false;
+    bool pass = false;
+    std::string last_error = "";
+};
+
+double vizbot_template_match_calib(
+        cv::Mat _img,
+        sv_vizbot_template_match_args& info1,
+        cv::Mat& OverlayImage);
+
+double vizbot_template_match_infer(
+        cv::Mat _img,
+        sv_vizbot_template_match_args& info1,
+        cv::Mat& OverlayImage);
+
+double vizbot_template_match_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx);
+
+extern std::string xmlSnippet;
+
+} // namespace ns_sv_vizbot_template_match
+
+
+class sv_vizbot_template_match
+{
+public:
+    sv_vizbot_template_match()
+    {
+        sv_func_map.insert(std::make_pair(
+            "vizbot_template_match",
+            &ns_sv_vizbot_template_match::vizbot_template_match_caller));
+
+
+        ns_sv_vizbot_template_match::xmlSnippet = R"(
+
+<Cam>
+
+<feature
+    name="vizbot_template_match"
+    Type="vizbot_template_match"
+    index="1"
+    Active="1"
+
+    widgetT1="0"
+    widgetT2="0"
+    widgetT3="0"
+    widgetT4="0"
+
+    Label1="Min Outer Score %"
+    cParam1="85"
+    cParamLL1="0"
+    cParamHL1="100"
+
+    Label2="Min Inner Score %"
+    cParam2="85"
+    cParamLL2="0"
+    cParamHL2="100"
+
+    Label3="Line Thickness"
+    cParam3="2"
+    cParamLL3="1"
+    cParamHL3="10"
+
+    Label4="Inner Search Margin"
+    cParam4="30"
+    cParamLL4="0"
+    cParamHL4="200"
+
+    Label5="Canny Low"
+    cParam5="50"
+    cParamLL5="1"
+    cParamHL5="255"
+
+    Label6="Canny High"
+    cParam6="150"
+    cParamLL6="1"
+    cParamHL6="255"
+
+    Label7="Outer Close Kernel"
+    cParam7="7"
+    cParamLL7="1"
+    cParamHL7="31"
+
+    Label8="Hu Distance Scale"
+    cParam8="12"
+    cParamLL8="1"
+    cParamHL8="50"
+
+    Min="0"
+    Max="100"
+    unit="%"
+
+    ROI_x="0"
+    ROI_y="0"
+    ROI_W="1000"
+    ROI_H="1000"
+    DeltaX="0"
+    DeltaY="0"
+    ExactShapeROI="0"
+
+    interactionMode="4"
+
+    iParam1="0"
+    iParam2="0"
+    iParam3="0"
+    iParam4="0"
+    iParam5="0"
+    iParam6="0"
+
+    mParam1="0"
+    mParam2="0"
+    mParam3="0"
+    mParam4="0"
+    mParam5="0"
+    mParam6="0"
+/>
+
+</Cam>
+
+)";
+
+        sv_xml_map.insert(std::make_pair(
+            "vizbot_template_match",
+            ns_sv_vizbot_template_match::xmlSnippet));
+
+        sv_xml_map.insert(std::make_pair(
+            "sv_vizbot_template_match",
+            ns_sv_vizbot_template_match::xmlSnippet));
+    }
+};
+
+static sv_vizbot_template_match sv_vizbot_template_match_dummy;
+
+struct sv_vizbot_template_match_archive_struct
+{
+    ns_sv_vizbot_template_match::sv_vizbot_template_match_args
+        sv_vizbot_template_match_info1;
+};
+
+extern sv_vizbot_template_match_archive_struct
+    sv_vizbot_template_match_calib_archive_arr[NoOfCamera_for_subprogram];
+
+extern sv_vizbot_template_match_archive_struct
+    sv_vizbot_template_match_infer_archive_arr[NoOfParts_for_subprogram];
+
+#endif // SV_VIZBOT_TEMPLATE_MATCH_H

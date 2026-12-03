@@ -1,0 +1,307 @@
+#ifndef SV_GRAY_AREA_H
+#define SV_GRAY_AREA_H
+
+#include "programs_structures.h"
+#include "sv_measurement_section.h"
+
+/*
+ * Grey area: how much of the ROI is covered by a blob of a given brightness.
+ *
+ * ---- What the operator does ----------------------------------------------
+ *
+ * Nothing is clicked. The feature works on its own ROI rectangle, drawn the
+ * ordinary way, and measures ONE blob inside it.
+ *
+ * Which blob: everything inside the grey range is kept, the leftovers are
+ * grouped into blobs, blobs outside the size filter are dropped, and the one
+ * of the requested rank -- largest by default -- is the blob that gets
+ * measured. Its area, in pixels, is the number this feature reports.
+ *
+ * ---- The two decision modes ------------------------------------------------
+ *
+ * SIMILARITY compares against an area taught during calibration. Teach once on
+ * a good part; every later frame is scored as a percentage of that master area
+ * and passes when the score clears the threshold. There is nothing to type in:
+ * the master comes from the part. Until it has been taught this mode measures
+ * nothing at all.
+ *
+ * AREA RANGE ignores the master and reports the measured area itself, judged
+ * against the feature's own Min and Max in pixels. Use it when the acceptable
+ * size is known up front rather than learned from a sample.
+ *
+ * ---- Following the part --------------------------------------------------
+ *
+ * This feature does not locate the part. With the Fixture panel off, the ROI
+ * stays exactly where it was drawn, whatever the part does.
+ *
+ * Switch it on and the ROI is carried through the fixture's transform before
+ * anything is measured, so a pad picked on a flange stays on it when the part
+ * comes round moved or turned. If the fixture is enabled and fails to locate
+ * the part, the frame is skipped rather than measured somewhere the part is
+ * not.
+ *
+ * The ROI is axis-aligned, so a turned part is followed by the upright box
+ * that encloses the turned one. That box is slightly larger than the taught
+ * ROI, which is why the blob size filter matters on a part that rotates: it is
+ * what keeps a neighbouring feature that the grown box now touches from being
+ * picked as the blob.
+ *
+ * ---- Output --------------------------------------------------------------
+ *
+ *   AREA RANGE   mParam[0], mParam[1]   measured blob area in PIXELS, judged
+ *                                       against Min/Max
+ *   SIMILARITY   mParam[0], mParam[1]   +1 pass / -1 fail; the similarity
+ *                                       percentage is drawn on the overlay
+ */
+
+namespace ns_sv_gray_area{
+
+
+// ----Step 1 : declare your structures here
+struct sv_gray_area_args{
+
+    // ---------- HIKROBOT STYLE THRESHOLD ----------
+    int grayMin = 0;
+    int grayMax = 255;
+
+    // 0 = Manual range, 1 = Otsu bright, 2 = Otsu dark
+    int thresholdMethod = 0;
+
+    // 0 = measure inside range, 1 = measure outside range
+    int reverseRange = 0;
+
+    // ---------- USER PARAMETERS ----------
+    int morphMode = 0;
+    int kernelSize = 3;
+    bool useHistEq = false;
+
+    double similarityThreshold = 95.0;
+    int precision = 1;   // 0=0.1%, 1=1%
+
+    // ---------- CALIB DATA ----------
+    int masterArea = 0;
+    bool templateValid = false;
+
+    // ---------- RUNTIME ----------
+    double lastSimilarity = 0.0;
+    int contourRank = 1;
+
+    int measuredArea = 0;
+    // 0 = similarity threshold, 1 = area range using UI Min/Max
+    int decisionMode = 0;
+
+    // Area Range filter for recognized blobs
+    int minBlobArea = 0;
+    int maxBlobArea = 99999999;
+};
+
+// ----Step 2 : declare your fns and caller headers;  callers are the functions called when dimtype string matches
+
+double sv_gray_area_calib(cv::Mat _img, cv::Rect rt,
+                          sv_gray_area_args& info,
+                          cv::Mat& OverlayImage);
+double sv_gray_area_infer(cv::Mat _img, cv::Rect rt,
+                          sv_gray_area_args& info,
+                          cv::Mat& OverlayImage);
+
+double sv_gray_area_match_caller(cv::Mat _img, cv::Rect rt,
+                                 common_variables1_args& camera_info1,
+                                 cv::Mat& OverlayImage,
+                                 features* ftri, bool& decision,
+                                 bool is_calib, int frame_idx);
+
+
+
+extern string xmlSnippet;
+
+}
+
+
+class sv_gray_area {
+public:
+    sv_gray_area(){
+
+        // ----Step 3 : set dimtype for the callers appropriately
+        //
+        // The dim_type stays "gray_test". It is the dispatch key that saved
+        // programs carry, so renaming it would orphan every program already
+        // using this feature. Only the catalog name changed, and that is read
+        // solely by the Add-feature dialog.
+        sv_func_map.insert(make_pair("gray_test", &ns_sv_gray_area::sv_gray_area_match_caller));
+
+        // The ROI is drawn by this feature, because with a fixture enabled the
+        // box that was measured is not the box that was taught.
+        sv_draws_own_roi.insert("gray_test");
+
+        // ----Step 4 : store the xml snippets below
+        //
+        // widgetT1 = 3 sliders, landing at cParam[0..2]. widgetT3 = 8
+        // dropdowns at dParam[0..7], whose labels continue the SAME numbering
+        // and so take Label4..Label11. widgetT4 = 1 range row, read as
+        // rParamMin[0][0] / rParamMax[0][0].
+        //
+        // The donor declared its dropdowns the standalone way -- dParamsN as a
+        // count, dParamNamesN for the text and dParamValsN for the numbers.
+        // Here a dropdown stores the selected TEXT and dParamValsN lists the
+        // choices, so the two collapse into one attribute and the caller maps
+        // the text to the number the algorithm wants. The choices and their
+        // defaults are the donor's, unchanged.
+        //
+        // There is no rGroup, so the grey range cannot be assigned to a panel
+        // and renders with the ungrouped controls.
+        //
+        // A bare <feature> element, merged into the measurement section.
+        ns_sv_gray_area::xmlSnippet = R"XML(
+<feature
+  name="gray_area"
+  Type="gray_test"
+  index="1"
+  Active="1"
+
+  widgetT1="3"
+  widgetT2="0"
+  widgetT3="8"
+  widgetT4="1"
+  widgetT5="0"
+  widgetT6="0"
+  widgetT7="0"
+  widgetT8="0"
+  widgetT9="0"
+  widgetT10="0"
+  widgetT11="0"
+  widgetT12="0"
+  widgetT13="0"
+
+  Panel1="Threshold"
+  PanelEnable1="free"
+  PanelHelp1="What counts as the blob.&#10;&#10;Manual range keeps every pixel whose grey level falls inside the Grey range, and is the one to use when the lighting is steady - it means the same thing on every part.&#10;&#10;Otsu bright and Otsu dark ignore the Grey range and let the image pick its own cut each frame. That rides out a drifting lamp, but it also means a part with nothing on it still produces a blob, because there is always a brightest half. Prefer manual unless the lighting genuinely moves.&#10;&#10;Which side of the range flips the selection: measure everything OUTSIDE the range instead of inside it. Use it when the background is the easy thing to describe and the feature is not."
+
+  Panel2="Cleanup"
+  PanelEnable2="free"
+  PanelHelp2="Applied before the blob is measured, so it changes the area.&#10;&#10;Remove noise deletes speckle smaller than the cleaning size. Fill gaps closes pinholes inside the blob. None leaves the pixels alone.&#10;&#10;Cleaning size is how big that is - Small through Very large. Too large and it eats real detail off the blob&apos;s edge, which shows up directly as a smaller area.&#10;&#10;Contrast enhancement spreads the ROI&apos;s grey levels over the full range first. It helps a flat, low-contrast image, but it rescales per frame, so a manual Grey range no longer means a fixed brightness once it is on."
+
+  Panel3="Blob selection"
+  PanelEnable3="free"
+  PanelHelp3="Which blob gets measured when the threshold leaves more than one.&#10;&#10;Blobs smaller than the smallest or larger than the largest are dropped first, then the survivors are ranked by area and the one you pick here is measured. Largest is right for most parts.&#10;&#10;The size filter is what makes this reliable on a part that moves: set the smallest above the speckle you do not care about, so a fleck of dirt can never be the blob that gets measured."
+
+  Panel4="Decision"
+  PanelEnable4="free"
+  PanelHelp4="How the measured area becomes a verdict.&#10;&#10;SIMILARITY scores each frame against the area taught during calibration and passes when the score clears the threshold. Teach it on a known good part first - until you do, this mode measures nothing.&#10;&#10;AREA RANGE ignores the taught area and reports the measured area in pixels, judged against this feature&apos;s Min and Max. Nothing needs teaching.&#10;&#10;Result precision only affects how the similarity percentage is rounded for display.&#10;&#10;Note: in Area range the reported number is HALVED in scale above 100000 px - it is divided by ten to keep it short. Set Min and Max against the number the overlay actually shows."
+
+  Panel5="Fixture"
+  PanelEnable5="fixture"
+  PanelSlot5="fixture"
+  PanelHelp5="Follow the part when it moves.&#10;&#10;OFF: the ROI stays exactly where it was drawn. That is right when the part is held in the same place every time.&#10;&#10;ON: a fixture feature locates the part once per frame and the ROI is carried onto it, so a pad picked on a flange stays on it when the part arrives moved or turned.&#10;&#10;The ROI is axis-aligned, so a turned part is followed by the upright box enclosing the turned one - slightly larger than what you drew. Set the blob size filter so that the extra margin cannot supply the blob.&#10;&#10;This feature does no part-finding of its own, so a part that moves with no fixture enabled is simply measured in the wrong place. If a fixture is enabled but fails to locate the part, the frame is skipped instead."
+
+  Max="99999999"
+  Min="0"
+  unit="px"
+
+  Label1="Similarity threshold (%)"
+  cParam1="95"   cParamLL1="0"   cParamHL1="100"
+  Group1="Decision"
+
+  Label2="Smallest blob to consider (px)"
+  cParam2="0"    cParamLL2="0"   cParamHL2="99999999"
+  Group2="Blob selection"
+
+  Label3="Largest blob to consider (px)"
+  cParam3="99999999"  cParamLL3="0"  cParamHL3="99999999"
+  Group3="Blob selection"
+
+  Label4="Threshold method"
+  dParam1="Manual range"
+  dParamVals1="Manual range,Otsu bright,Otsu dark"
+  Group4="Threshold"
+
+  Label5="Which side of the range"
+  dParam2="Inside range"
+  dParamVals2="Inside range,Outside range"
+  Group5="Threshold"
+
+  Label6="Noise cleaning"
+  dParam3="None"
+  dParamVals3="None,Remove noise,Fill gaps"
+  Group6="Cleanup"
+
+  Label7="Cleaning size"
+  dParam4="Medium"
+  dParamVals4="Small,Medium,Large,Very large"
+  Group7="Cleanup"
+
+  Label8="Contrast enhancement"
+  dParam5="Off"
+  dParamVals5="Off,On"
+  Group8="Cleanup"
+
+  Label9="Result precision"
+  dParam6="0.1 percent"
+  dParamVals6="0.1 percent,1 percent"
+  Group9="Decision"
+
+  Label10="Blob selection"
+  dParam7="Largest"
+  dParamVals7="Largest,Second largest,Third largest,Fourth largest,Fifth largest"
+  Group10="Blob selection"
+
+  Label11="Decision mode"
+  dParam8="Similarity"
+  dParamVals8="Similarity,Area range"
+  Group11="Decision"
+
+  rLabel1="Grey range"
+  rParamLL1="0"
+  rParamHL1="255"
+  rParamMin1="0"
+  rParamMax1="255"
+
+  iParam1="0"
+  iParam2="0"
+  iParam3="0"
+  iParam4="0"
+  iParam5="0"
+  iParam6="0"
+
+  mParam1="0"
+  mParam2="0"
+  mParam3="0"
+  mParam4="0"
+  mParam5="0"
+  mParam6="0"
+
+  MomentBasedModification="0"
+  ExactShapeROI="0"
+
+  UseFixture="0"
+  FixtureRef=""
+
+  ROI_x="102"
+  ROI_y="93"
+  ROI_W="934"
+  ROI_H="842"
+  DeltaX="0"
+  DeltaY="0"
+/>
+)XML";
+
+        sv_measurement_section::add(ns_sv_gray_area::xmlSnippet);
+
+
+    }
+};
+static sv_gray_area sv_gray_area_dummy;
+
+struct sv_gray_area_archive_struct{
+
+    // ----Step 5 : declare the instances of strucutres you declared above, make sure to prepend namespace before using ::
+    ns_sv_gray_area::sv_gray_area_args sv_gray_area_info1;
+
+
+};
+extern sv_gray_area_archive_struct sv_gray_area_calib_archive_arr[NoOfCamera_for_subprogram];
+extern sv_gray_area_archive_struct sv_gray_area_infer_archive_arr[NoOfParts_for_subprogram];
+
+
+
+
+#endif // SV_GRAY_AREA_H

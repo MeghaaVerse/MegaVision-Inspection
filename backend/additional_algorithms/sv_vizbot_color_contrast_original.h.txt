@@ -1,0 +1,408 @@
+#ifndef SV_VIZBOT_COLOR_CONTRAST_H
+#define SV_VIZBOT_COLOR_CONTRAST_H
+
+#include "programs_structures.h"
+#include "sv_measurement_section.h"
+
+/*
+ * Colour contrast: does this area still have the same MIX of colours it was
+ * taught with.
+ *
+ * ---- What the operator does ----------------------------------------------
+ *
+ * Two tools, one rectangle each:
+ *
+ *   DETECTION AREA     the area judged on every frame
+ *   REFERENCE COLOUR   a patch of the correct appearance, taught once
+ *
+ * Calibration stores the reference patch's pixels. Every frame after that, a
+ * colour histogram of the detection area is compared against a histogram of
+ * that stored patch, and the frame passes when the match clears the minimum
+ * score.
+ *
+ * The two rectangles can sit anywhere. The reference does not have to be
+ * inside the detection area, and it is not drawn in run mode.
+ *
+ * ---- What it compares -----------------------------------------------------
+ *
+ * A DISTRIBUTION, not a position. It answers "is this area made of the same
+ * colours in the same proportions", so it catches a wrong shade, a faded or
+ * discoloured surface, a missing coloured component, or the wrong part
+ * entirely. It says nothing about WHERE anything is -- shuffle the colours
+ * around inside the area and the score does not move.
+ *
+ * Feature type chooses what goes into the histogram:
+ *
+ *   Chromatogram   hue only, or hue and brightness. Ignores how STRONG the
+ *                  colour is, so it holds up when lighting changes the
+ *                  saturation. This is the default.
+ *   Histogram      hue and saturation, or hue, saturation and brightness.
+ *                  Stricter, and better when two colours share a hue but
+ *                  differ in how vivid they are.
+ *
+ * Brightness enable adds the value channel in both cases. Leave it off when
+ * the lamp or the ambient light moves; turn it on when a light and a dark
+ * version of the same colour must be told apart.
+ *
+ * ---- Reading the score -----------------------------------------------------
+ *
+ * The score is a histogram correlation mapped from -1..+1 onto 0..100. That
+ * means 100 is a perfect match, 50 is NO RELATIONSHIP AT ALL, and below 50 is
+ * an actively opposite distribution. A completely wrong colour therefore
+ * scores around 50, not 0 -- so a minimum score below 50 accepts anything and
+ * the useful range to set it in is roughly 60 to 95.
+ *
+ * Sensitivity ADDS to the score before it is judged: Low adds 0, Medium 5,
+ * High 10. It does not widen a band; it makes passing easier by that many
+ * points.
+ *
+ * ---- Following the part --------------------------------------------------
+ *
+ * This feature does not locate the part. With the Fixture panel off, the
+ * detection area stays exactly where it was drawn.
+ *
+ * Switch it on and the detection area is carried through the fixture's
+ * transform. The reference rectangle is not transformed: its PIXELS were
+ * copied at calibration and that copy is what every frame is compared against.
+ *
+ * ---- Output --------------------------------------------------------------
+ *
+ *   mParam[0], mParam[1]   the match score, 0-100
+ *
+ * The score is drawn on the overlay too. The verdict comes from the Minimum
+ * score setting in the Judge panel, NOT from the Min/Max at the top of the
+ * feature -- those are only the range the reported number is displayed
+ * against.
+ *
+ * NOTE: the taught reference patch lives in the calibration archive, which is
+ * memory only. After a service restart this feature reports "colour contrast
+ * template not calibrated" until the operator opens it once in calibration
+ * again.
+ */
+
+namespace ns_sv_vizbot_color_contrast
+{
+
+static const int MAX_TOTAL_ROI_COUNT = 2;
+
+
+//============================================================
+// ARGUMENT STRUCT
+//============================================================
+
+struct sv_vizbot_color_contrast_args
+{
+    //--------------------------------------------------------
+    // USER PARAMETERS
+    //--------------------------------------------------------
+
+    // Sensitivity:
+    // 0 = Low
+    // 1 = Medium
+    // 2 = High
+    int sensitivity = 1;
+
+
+    // Feature Type:
+    // 0 = Histogram Feature
+    // 1 = Chromatogram Feature
+    int feature_type = 1;
+
+
+    // Brightness Enable:
+    // 0 = Disable
+    // 1 = Enable
+    int brightness_enable = 1;
+
+
+    // Minimum similarity score
+    // Range = 0..100
+    double min_score = 80.0;
+
+
+    //--------------------------------------------------------
+    // ROI DATA
+    //--------------------------------------------------------
+
+    // The donor took these from one ordered ToolROIsIn list, entry 0 the
+    // template and entry 1 the detection area. This project has no such
+    // member, so they are two separate drawn-shape slots instead: slot 0 is
+    // the detection area and slot 1 the reference colour, matching the other
+    // colour features rather than the donor's ordering.
+
+    cv::Rect template_roi;
+
+    cv::Rect detection_roi;
+
+
+    //--------------------------------------------------------
+    // CALIBRATION DATA
+    //--------------------------------------------------------
+
+    // Actual calibrated template image.
+    //
+    // We store the image rather than one fixed histogram because
+    // Feature Type / Brightness can be changed using dParam.
+    cv::Mat template_bgr;
+
+
+    bool template_valid = false;
+
+    bool roi_selection_valid = false;
+
+
+    //--------------------------------------------------------
+    // RUNTIME OUTPUT
+    //--------------------------------------------------------
+
+    double similarity = 0.0;
+
+    double tolerance = 0.0;
+
+    bool pass = false;
+
+    std::string last_error = "";
+
+
+    //--------------------------------------------------------
+    // DISPLAY
+    //--------------------------------------------------------
+
+    bool display = true;
+
+    int lt = 3;
+
+
+    cv::Point text_start_pt =
+        cv::Point(
+            25,
+            50);
+
+
+    int text_line_spacing_y = -1;
+
+    double fontScale = -1;
+
+    int fontthickness = -1;
+};
+
+
+//============================================================
+// CALIBRATION
+//============================================================
+
+double color_contrast_calib(
+        cv::Mat _img,
+        sv_vizbot_color_contrast_args& info1,
+        cv::Mat& OverlayImage);
+
+
+//============================================================
+// INFERENCE
+//============================================================
+
+double color_contrast_infer(
+        cv::Mat _img,
+        sv_vizbot_color_contrast_args& info1,
+        cv::Mat& OverlayImage);
+
+
+//============================================================
+// CALLER
+//============================================================
+
+double color_contrast_caller(
+        cv::Mat _img,
+        cv::Rect rt,
+        common_variables1_args& camera_info1,
+        cv::Mat& OverlayImage,
+        features* ftri,
+        bool& decision,
+        bool is_calib,
+        int frame_idx);
+
+
+extern std::string xmlSnippet;
+
+} // namespace ns_sv_vizbot_color_contrast
+
+
+
+//============================================================
+// FEATURE REGISTRATION
+//============================================================
+
+class sv_vizbot_color_contrast
+{
+public:
+
+    sv_vizbot_color_contrast()
+    {
+        sv_func_map.insert(
+            std::make_pair(
+                "vizbot_color_contrast",
+                &ns_sv_vizbot_color_contrast::
+                    color_contrast_caller));
+
+
+        // Both rectangles are drawn by this feature, and with a fixture
+        // enabled the area compared is not the one taught.
+        sv_draws_own_roi.insert("vizbot_color_contrast");
+
+
+        /*
+         * widgetT1 = 1 slider at cParam[0]. widgetT3 = 3 dropdowns at
+         * dParam[0..2], whose labels continue the same numbering and so take
+         * Label2..Label4. widgetT11 = 2 shape slots, one rectangle each.
+         *
+         * Rewiring for this project:
+         *
+         * 1. Dropdowns store the selected TEXT here, so the donor's
+         *    dParamsN / dParamNamesN / dParamValsN triple collapses into one
+         *    dParamValsN and the caller maps the text back to the donor's
+         *    numbers. Choices and defaults unchanged.
+         *
+         * 2. The ROIs came from ToolROIsIn, one ordered list. That member does
+         *    not exist here, so they are two named shape slots. Slot 0 is the
+         *    DETECTION area and slot 1 the REFERENCE, which is the opposite of
+         *    the donor's list order but matches the other colour features --
+         *    with named tools the index is arbitrary, and one convention
+         *    across the set is worth more than matching a list this project
+         *    does not have.
+         *
+         * interactionMode is not an attribute this project reads, so it is
+         * gone.
+         *
+         * A bare <feature> element, merged into the measurement section.
+         */
+        ns_sv_vizbot_color_contrast::xmlSnippet = R"XML(
+<feature
+    name="color_contrast"
+    Type="vizbot_color_contrast"
+    index="1"
+    Active="1"
+
+    widgetT1="1"
+    widgetT2="0"
+    widgetT3="3"
+    widgetT4="0"
+    widgetT5="0"
+    widgetT6="0"
+    widgetT7="0"
+    widgetT8="0"
+    widgetT9="0"
+    widgetT10="0"
+    widgetT11="2"
+    widgetT12="0"
+    widgetT13="0"
+
+    Panel1="Detection area and reference"
+    PanelSlot1="shapes"
+    PanelHelp1="TWO tools, one rectangle each.&#10;&#10;DETECTION AREA: the area judged on every frame.&#10;&#10;REFERENCE COLOUR: a patch of the correct appearance. Its PIXELS are copied once during calibration and every later frame is compared against that copy. It can sit anywhere - it does not have to be inside the detection area - and it is not drawn in run mode.&#10;&#10;Draw the reference on a part you know is good, covering the same mix of colours the detection area should contain. If the detection area covers a whole label and the reference covers only one stripe of it, the two histograms describe different things and the score will be low on a perfectly good part."
+
+    Panel2="Comparison"
+    PanelEnable2="free"
+    PanelHelp2="What goes into the comparison.&#10;&#10;This compares a DISTRIBUTION, not a position: whether the area is made of the same colours in the same proportions. Shuffle the colours around inside the area and the score does not move.&#10;&#10;Chromatogram uses hue only, or hue and brightness. It ignores how strong the colour is, so it holds up when the lighting changes the saturation - this is the default.&#10;&#10;Histogram uses hue and saturation, or all three. Stricter, and the better choice when two colours share a hue but differ in how vivid they are.&#10;&#10;Brightness enable adds the value channel in either case. Leave it off when the lamp or the ambient light moves; turn it on when a light and a dark version of the same colour must be told apart."
+
+    Panel3="Judge"
+    PanelEnable3="free"
+    PanelHelp3="The score is a histogram correlation mapped onto 0-100, so 100 is a perfect match and 50 is NO RELATIONSHIP AT ALL. A completely wrong colour scores around 50, not 0 - a minimum score below 50 therefore accepts anything, and the useful range to set it in is roughly 60 to 95.&#10;&#10;Sensitivity ADDS to the score before it is judged: Low adds 0, Medium 5, High 10. It does not widen a band, it makes passing easier by that many points.&#10;&#10;The verdict comes from Minimum score here. The Min and Max at the top of the feature are only the range the reported score is shown against - changing them does not change the result."
+
+    Panel4="Fixture"
+    PanelEnable4="fixture"
+    PanelSlot4="fixture"
+    PanelHelp4="Follow the part when it moves.&#10;&#10;OFF: the detection area stays exactly where it was drawn. That is right when the part is held in the same place every time.&#10;&#10;ON: a fixture feature locates the part once per frame and the detection area is carried onto it.&#10;&#10;The reference rectangle is NOT carried. Its pixels were copied at calibration and that copy is what every frame is compared against.&#10;&#10;The area is axis-aligned, so a turned part is followed by the upright box enclosing the turned one - a little larger than what you drew. Anything extra it picks up joins the histogram and lowers the score.&#10;&#10;If a fixture is enabled but fails to locate the part, the frame is skipped instead."
+
+    Label1="Minimum score (%)"
+    cParam1="80"
+    cParamLL1="0"
+    cParamHL1="100"
+    Group1="Judge"
+
+    Label2="Sensitivity"
+    dParam1="Medium"
+    dParamVals1="Low,Medium,High"
+    Group2="Judge"
+
+    Label3="Feature type"
+    dParam2="Chromatogram Feature"
+    dParamVals2="Histogram Feature,Chromatogram Feature"
+    Group3="Comparison"
+
+    Label4="Brightness"
+    dParam3="Enable"
+    dParamVals3="Disable,Enable"
+    Group4="Comparison"
+
+    sKind1="1" sLabel1="DETECTION AREA - the area judged every frame"        sMax1="1" sPointMax1="0"
+    sKind2="1" sLabel2="REFERENCE COLOUR - a patch of the correct appearance" sMax2="1" sPointMax2="0"
+
+    Min="0"
+    Max="100"
+    unit="%"
+
+    iParam1="0"
+    iParam2="0"
+    iParam3="0"
+    iParam4="0"
+    iParam5="0"
+    iParam6="0"
+
+    mParam1="0"
+    mParam2="0"
+    mParam3="0"
+    mParam4="0"
+    mParam5="0"
+    mParam6="0"
+
+    MomentBasedModification="0"
+    ExactShapeROI="0"
+
+    UseFixture="0"
+    FixtureRef=""
+
+    ROI_x="0"
+    ROI_y="0"
+    ROI_W="1000"
+    ROI_H="1000"
+    DeltaX="0"
+    DeltaY="0"
+/>
+)XML";
+
+
+        sv_measurement_section::add(
+            ns_sv_vizbot_color_contrast::xmlSnippet);
+    }
+};
+
+
+
+static sv_vizbot_color_contrast
+    sv_vizbot_color_contrast_dummy;
+
+
+
+//============================================================
+// ARCHIVE
+//============================================================
+
+struct sv_vizbot_color_contrast_archive_struct
+{
+    ns_sv_vizbot_color_contrast::
+        sv_vizbot_color_contrast_args
+            sv_vizbot_color_contrast_info1;
+};
+
+
+extern sv_vizbot_color_contrast_archive_struct
+    sv_vizbot_color_contrast_calib_archive_arr[
+        NoOfCamera_for_subprogram];
+
+
+extern sv_vizbot_color_contrast_archive_struct
+    sv_vizbot_color_contrast_infer_archive_arr[
+        NoOfParts_for_subprogram];
+
+
+#endif // SV_VIZBOT_COLOR_CONTRAST_H

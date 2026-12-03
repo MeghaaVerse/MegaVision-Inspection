@@ -1,0 +1,861 @@
+#include "sv_gray_area.h"
+
+#include "vision/FixtureBinding.h"
+#include "vision/FixtureLocator.h"
+
+sv_gray_area_archive_struct sv_gray_area_calib_archive_arr[NoOfCamera_for_subprogram];
+sv_gray_area_archive_struct sv_gray_area_infer_archive_arr[NoOfParts_for_subprogram];
+
+namespace ns_sv_gray_area{
+
+string xmlSnippet;
+
+enum ftri_mode{
+    OUTPUT_MM = 1,
+    OUTPUT_PIX = 2,
+    OUTPUT_TRUE_FALSE = 3
+};
+
+int set_ftri_mparams_in_mm(double output_val, features* ftri, bool& decision, bool is_calib){
+
+    double Width = output_val;
+    ftri->mParam[0]=double(Width);
+    if(is_calib){
+        ftri->iParam[2]=ftri->mParam[0];
+    }
+    if(abs(ftri->iParam[2]) > 0){
+        ftri->mParam[1]=(ftri->mParam[0]*ftri->cParam[0])/ftri->iParam[2];
+    } else {
+        ftri->mParam[1]=0;
+    }
+    if(ftri->mParam[1]<ftri->min||ftri->mParam[1]>ftri->max) {
+        ftri->decision=false;
+        decision=false;
+        ftri->defectCount++;
+    } else {
+        ftri->decision=true;
+    }
+    return 1;
+
+}
+
+int set_ftri_mparams_in_pixel(double output_val, features* ftri, bool& decision, bool is_calib){
+
+    double Width = output_val;
+    ftri->mParam[0] = double(Width);
+    ftri->mParam[1] = ftri->mParam[0];
+    if(ftri->mParam[1] < ftri->min || ftri->mParam[1] > ftri->max) {
+        ftri->decision = false;
+        decision = false;
+        ftri->defectCount++;
+    } else {
+        ftri->decision = true;
+    }
+    return 1;
+
+}
+
+int set_ftri_mparams_as_true_false(double output_val, features* ftri, bool& decision, bool is_calib){
+
+    double Width = output_val;
+    ftri->mParam[0] = double(Width);
+    ftri->mParam[1] = double(Width);
+    if(ftri->mParam[1] <= 0){
+        ftri->decision = false;
+        decision = false;
+        ftri->defectCount++;
+    } else {
+        ftri->decision = true;
+    }
+    return 1;
+
+}
+
+int set_ftri_mparams(double output_val, features* ftri, bool& decision, bool is_calib, int mode){
+
+    if(mode == OUTPUT_MM){
+        set_ftri_mparams_in_mm(output_val, ftri, decision, is_calib);
+    } else if(mode == OUTPUT_PIX){
+        set_ftri_mparams_in_pixel(output_val, ftri, decision, is_calib);
+    } else if(mode == OUTPUT_TRUE_FALSE) {
+        set_ftri_mparams_as_true_false(output_val, ftri, decision, is_calib);
+    } else {
+        set_ftri_mparams_as_true_false(output_val, ftri, decision, is_calib);
+    }
+
+    return 1;
+}
+
+void get_current_program_info(sv_gray_area_archive_struct*& info1_out, features* ftri, bool is_calib, int frame_idx){
+
+    if(is_calib){
+        int idx = ftri->cam_id-1;
+        if(idx >= NoOfCamera_for_subprogram){
+            cout << "sv_gray_area error : idx >= NoOfCamera_for_subprogram" << endl;
+            idx = 0;
+        }
+        info1_out = &sv_gray_area_calib_archive_arr[idx];
+    } else {
+        int idx = frame_idx;
+        if(idx >= NoOfParts_for_subprogram){
+            cout << "sv_gray_area error : idx >= NoOfParts_for_subprogram" << endl;
+            idx = 0;
+        }
+        info1_out = &sv_gray_area_infer_archive_arr[idx];
+    }
+
+    return;
+}
+
+int getBiggestRegion(Mat stats, vector<int> valid_labels){
+
+    int req_label = -1;
+    int max_area = -1;
+    for(int idx = 0; idx < valid_labels.size(); idx++){
+        int l = valid_labels[idx];
+        int area = stats.at<int>(l, CC_STAT_AREA);
+        if(area > max_area){
+            max_area = area;
+            req_label = l;
+        }
+    }
+
+    return req_label;
+}
+
+int findBiggestContour(vector<vector<Point>> contours, vector<int> valid_labels){
+    int req_label = -1;
+    double max_area = -1;
+    //    cout << valid_labels.size() << endl;
+    for(int idx = 0; idx < valid_labels.size(); idx++){
+        int i = valid_labels[idx];
+        double area = contourArea(contours[i]);
+        //        cout << i << " : " << area << endl;
+        if(area > max_area){
+            max_area = area;
+            req_label = i;
+        }
+    }
+    return req_label;
+}
+
+// Dead donor helper, kept for parity with the standalone file. The body stays
+// stubbed: this build links OpenCV without highgui, so namedWindow/imshow do
+// not resolve, and there is no screen on the Pi to show a window on anyway.
+void display_img(string window_name, Mat img, Size size){
+    (void)window_name;
+    (void)img;
+    (void)size;
+}
+
+
+static void to_gray_safe(const cv::Mat& src, cv::Mat& gray)
+{
+    if (src.channels() == 1)
+        gray = src.clone();
+    else
+        cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
+}
+
+static void apply_morph(const cv::Mat& src, cv::Mat& dst,
+                        int morphMode, int ksize)
+{
+    if (morphMode == 0)
+    {
+        dst = src.clone();   // prevent aliasing bug
+        return;
+    }
+
+
+    int k = (ksize < 1 ? 3 : (ksize % 2 == 0 ? ksize+1 : ksize));
+    cv::Mat K = cv::getStructuringElement(cv::MORPH_ELLIPSE,
+                                          cv::Size(k,k));
+
+    if (morphMode == 1)      // Open: remove tiny noise
+        cv::morphologyEx(src, dst, cv::MORPH_OPEN,  K);
+    else if (morphMode == 2) // Close: fill small gaps
+        cv::morphologyEx(src, dst, cv::MORPH_CLOSE, K);
+    else
+        dst = src;
+}
+
+
+
+
+
+static void preprocess_for_gray_area(
+    const cv::Mat& srcColor,
+    const sv_gray_area_args& info,
+    cv::Mat& binOut,
+    cv::Mat* debugMask = nullptr)
+{
+    cv::Mat gray;
+    to_gray_safe(srcColor, gray);
+
+    if (gray.depth() != CV_8U)
+    {
+        double minVal = 0, maxVal = 0;
+        cv::minMaxLoc(gray, &minVal, &maxVal);
+
+        if (maxVal > minVal)
+            gray.convertTo(gray, CV_8U, 255.0 / (maxVal - minVal),
+                           -minVal * 255.0 / (maxVal - minVal));
+        else
+            gray.convertTo(gray, CV_8U);
+    }
+
+    if (info.useHistEq)
+        cv::equalizeHist(gray, gray);
+
+    cv::Mat grayMorph;
+    apply_morph(gray, grayMorph, info.morphMode, info.kernelSize);
+
+    if (info.thresholdMethod == 1)
+    {
+        cv::threshold(grayMorph, binOut, 0, 255,
+                      cv::THRESH_BINARY | cv::THRESH_OTSU);
+    }
+    else if (info.thresholdMethod == 2)
+    {
+        cv::threshold(grayMorph, binOut, 0, 255,
+                      cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+    }
+    else
+    {
+        int gmin = std::max(0, std::min(255, info.grayMin));
+        int gmax = std::max(0, std::min(255, info.grayMax));
+
+        if (gmin > gmax)
+            std::swap(gmin, gmax);
+
+        cv::inRange(grayMorph, cv::Scalar(gmin), cv::Scalar(gmax), binOut);
+
+        if (info.reverseRange)
+            cv::bitwise_not(binOut, binOut);
+    }
+
+    if (debugMask)
+        *debugMask = binOut.clone();
+}
+
+
+
+static bool extract_ranked_blob_mask(
+        const cv::Mat& bin,
+        int rank,
+        int minBlobArea,
+        int maxBlobArea,
+        cv::Mat& maskOut)
+{
+    maskOut = cv::Mat::zeros(bin.size(), CV_8UC1);
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(bin.clone(),
+                     contours,
+                     cv::RETR_EXTERNAL,
+                     cv::CHAIN_APPROX_NONE);
+
+    if (contours.empty())
+        return false;
+
+    struct Item { double area; int idx; };
+    std::vector<Item> list;
+
+    int minA = std::max(0, minBlobArea);
+    int maxA = std::max(minA, maxBlobArea);
+
+    for (int i = 0; i < (int)contours.size(); ++i)
+    {
+        double a = std::fabs(cv::contourArea(contours[i]));
+
+        if (a < minA)
+            continue;
+
+        if (a > maxA)
+            continue;
+
+        list.push_back({a, i});
+    }
+
+    if (list.empty())
+        return false;
+
+    std::sort(list.begin(), list.end(),
+              [](const Item& A, const Item& B)
+              {
+                  return A.area > B.area;
+              });
+
+    int k = std::max(1, rank);
+    if (k > (int)list.size())
+        k = list.size();
+
+    int useIdx = list[k - 1].idx;
+
+    cv::drawContours(maskOut,
+                     contours,
+                     useIdx,
+                     cv::Scalar(255),
+                     cv::FILLED);
+
+    return true;
+}
+
+
+double sv_gray_area_calib(cv::Mat _img, cv::Rect rt,
+                          sv_gray_area_args& info,
+                          cv::Mat& OverlayImage)
+{
+    if (_img.empty())
+        return -1;
+
+    cv::Rect r = rt & cv::Rect(0, 0, _img.cols, _img.rows);
+    if (r.width <= 0 || r.height <= 0)
+        return -1;
+
+    if (OverlayImage.empty())
+    {
+        if (_img.channels() == 1)
+            cv::cvtColor(_img, OverlayImage, cv::COLOR_GRAY2BGR);
+        else
+            OverlayImage = _img.clone();
+    }
+    else if (OverlayImage.channels() == 1)
+    {
+        cv::cvtColor(OverlayImage, OverlayImage, cv::COLOR_GRAY2BGR);
+    }
+
+    cv::Mat roi = _img(r).clone();
+
+    cv::Mat bin, dbg;
+    preprocess_for_gray_area(roi, info, bin, &dbg);
+
+cv::Mat overlayROI = OverlayImage(r);
+
+    cv::Mat blobMask;
+    if (!extract_ranked_blob_mask(bin,
+                                  info.contourRank,
+                                  info.minBlobArea,
+                                  info.maxBlobArea,
+                                  blobMask))
+    {
+        info.templateValid = false;
+        info.masterArea = 0;
+
+        cv::putText(OverlayImage,
+                    "NO VALID GRAY AREA",
+                    cv::Point(20, 30),
+                    cv::FONT_HERSHEY_DUPLEX,
+                    0.8,
+                    cv::Scalar(0, 0, 255),
+                    2);
+        return -1;
+    }
+
+    int area = cv::countNonZero(blobMask);
+    if (area <= 0)
+    {
+        info.templateValid = false;
+        info.masterArea = 0;
+        return -1;
+    }
+
+    info.measuredArea = area;
+    info.masterArea = area;
+    info.templateValid = true;
+    info.lastSimilarity = 100.0;
+
+
+
+    cv::Mat colorOverlay = overlayROI.clone();
+    colorOverlay.setTo(cv::Scalar(0, 255, 0), blobMask);
+
+    cv::addWeighted(colorOverlay, 0.65,
+                    overlayROI, 0.35,
+                    0,
+                    overlayROI);
+
+    // draw contour boundary also, so selected area is clear
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(blobMask.clone(), contours,
+                     cv::RETR_EXTERNAL,
+                     cv::CHAIN_APPROX_SIMPLE);
+
+    cv::drawContours(overlayROI, contours, -1,
+                     cv::Scalar(0, 255, 255),
+                     2);
+
+    cv::putText(OverlayImage,
+                cv::format("MASTER AREA STORED: %d px", area),
+                cv::Point(20, 30),
+                cv::FONT_HERSHEY_DUPLEX,
+                0.8,
+                cv::Scalar(0, 255, 0),
+                2);
+
+    return (double)area;
+}
+
+
+
+
+double sv_gray_area_infer(cv::Mat _img, cv::Rect rt,
+                          sv_gray_area_args& info,
+                          cv::Mat& OverlayImage)
+{
+    if (_img.empty())
+        return -1;
+
+    if (info.decisionMode == 0 && !info.templateValid)
+        return -1;
+
+    cv::Rect r = rt & cv::Rect(0, 0, _img.cols, _img.rows);
+    if (r.width <= 0 || r.height <= 0)
+        return -1;
+
+    if (OverlayImage.empty())
+    {
+        if (_img.channels() == 1)
+            cv::cvtColor(_img, OverlayImage, cv::COLOR_GRAY2BGR);
+        else
+            OverlayImage = _img.clone();
+    }
+    else if (OverlayImage.channels() == 1)
+    {
+        cv::cvtColor(OverlayImage, OverlayImage, cv::COLOR_GRAY2BGR);
+    }
+
+    cv::Mat roi = _img(r).clone();
+
+    cv::Mat bin, dbg;
+    preprocess_for_gray_area(roi, info, bin, &dbg);
+
+cv::Mat overlayROI = OverlayImage(r);
+
+    cv::Mat blobMask;
+    if (!extract_ranked_blob_mask(bin,
+                                  info.contourRank,
+                                  info.minBlobArea,
+                                  info.maxBlobArea,
+                                  blobMask))
+    {
+        info.measuredArea = 0;
+        info.lastSimilarity = 0.0;
+
+        cv::putText(OverlayImage,
+                    "NO VALID GRAY AREA",
+                    cv::Point(20, 30),
+                    cv::FONT_HERSHEY_DUPLEX,
+                    0.8,
+                    cv::Scalar(0, 0, 255),
+                    2);
+
+        return (info.decisionMode == 1) ? 0 : -1;
+    }
+
+    int testArea = cv::countNonZero(blobMask);
+    int refArea = info.masterArea;
+
+    info.measuredArea = testArea;
+
+    double sim = 0.0;
+    if (refArea > 0)
+    {
+        double diff = std::abs(testArea - refArea);
+        sim = 100.0 * (1.0 - (diff / refArea));
+        if (sim < 0.0)
+            sim = 0.0;
+    }
+
+    if (info.precision == 1)
+        sim = std::round(sim);
+    else
+        sim = std::round(sim * 10.0) / 10.0;
+
+    info.lastSimilarity = sim;
+
+    bool isOk = false;
+    double returnVal = -1;
+
+    double areaOutput = (double)testArea;
+
+    // Keep output easy to handle in UI.
+    // Example: 405958 px becomes 40596.
+    if (areaOutput > 100000.0)
+        areaOutput = std::round(areaOutput / 10.0);
+    else
+        areaOutput = std::round(areaOutput);
+
+    if (info.decisionMode == 1)
+    {
+        // Area range mode:
+        // return measured selected area, scaled only if very large.
+        // UI Min/Max columns decide OK/NG.
+        isOk = true;
+        returnVal = areaOutput;
+    }
+    else
+    {
+        // Similarity mode: pass/fail by similarity threshold.
+        isOk = (sim >= info.similarityThreshold);
+        returnVal = isOk ? 1.0 : -1.0;
+    }
+
+
+
+
+
+    cv::Scalar fillColor = isOk ? cv::Scalar(0, 255, 0)
+                                : cv::Scalar(0, 0, 255);
+
+    cv::Scalar contourColor = isOk ? cv::Scalar(0, 255, 255)
+                                   : cv::Scalar(0, 255, 255);
+
+    cv::Mat colorOverlay = overlayROI.clone();
+    colorOverlay.setTo(fillColor, blobMask);
+
+    cv::addWeighted(colorOverlay, 0.65,
+                    overlayROI, 0.35,
+                    0,
+                    overlayROI);
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(blobMask.clone(), contours,
+                     cv::RETR_EXTERNAL,
+                     cv::CHAIN_APPROX_SIMPLE);
+
+    cv::drawContours(overlayROI, contours, -1,
+                     contourColor,
+                     2);
+
+    char buf[160];
+
+    if (info.decisionMode == 1)
+    {
+        snprintf(buf, sizeof(buf),
+                 "Area=%d px  Out=%.0f",
+                 testArea,
+                 returnVal);
+    }
+    else
+    {
+        snprintf(buf, sizeof(buf),
+                 "Area=%d px  Sim=%.2f%% Thr=%.2f",
+                 testArea,
+                 sim,
+                 info.similarityThreshold);
+    }
+
+    cv::putText(OverlayImage,
+                buf,
+                cv::Point(20, 30),
+                cv::FONT_HERSHEY_DUPLEX,
+                0.8,
+                cv::Scalar(255, 255, 0),
+                2);
+
+    cv::putText(OverlayImage,
+                isOk ? "OK" : "NG",
+                cv::Point(20, 70),
+                cv::FONT_HERSHEY_DUPLEX,
+                1.2,
+                isOk ? cv::Scalar(0, 255, 0)
+                     : cv::Scalar(0, 0, 255),
+                3);
+
+    return returnVal;
+}
+
+
+/*
+ * A dropdown stores the selected TEXT here, not an index. Empty means the
+ * program was saved before the control existed, and the struct's own default
+ * is the right answer for it.
+ */
+static QString dp(const features* ftri, size_t index)
+{
+    return (ftri && index < ftri->dParam.size()) ? ftri->dParam[index] : QString();
+}
+
+
+double sv_gray_area_match_caller(cv::Mat _img, cv::Rect rt,
+                                 common_variables1_args& camera_info1,
+                                 cv::Mat& OverlayImage,
+                                 features* ftri, bool& decision,
+                                 bool is_calib, int frame_idx)
+{
+    std::cout << "\n================ GRAY AREA MATCH CALLER =================\n";
+    std::cout << "CALLER: is_calib=" << is_calib
+              << " frame_idx=" << frame_idx
+              << " cam_id=" << ftri->cam_id << "\n";
+
+    sv_gray_area_archive_struct* program_info_ptr;
+    get_current_program_info(program_info_ptr, ftri, is_calib, frame_idx);
+
+    sv_gray_area_args& info =
+        program_info_ptr->sv_gray_area_info1;
+
+    // ---- Gray range from rParam ----
+    info.grayMin = 0;
+    info.grayMax = 255;
+
+    if (ftri->rParamMin.size() > 0 &&
+        ftri->rParamMax.size() > 0 &&
+        ftri->rParamMin[0].size() > 0 &&
+        ftri->rParamMax[0].size() > 0)
+    {
+        info.grayMin = (int)ftri->rParamMin[0][0];
+        info.grayMax = (int)ftri->rParamMax[0][0];
+    }
+
+    // ---- cParam ----
+    // cParam1 = similarity threshold
+    // cParam2 = min blob area filter
+    // cParam3 = max blob area filter
+    if (ftri->cParam.size() >= 1)
+        info.similarityThreshold = ftri->cParam[0];
+
+    if (ftri->cParam.size() >= 2)
+        info.minBlobArea = std::max(0, (int)ftri->cParam[1]);
+
+    if (ftri->cParam.size() >= 3)
+        info.maxBlobArea = std::max(info.minBlobArea, (int)ftri->cParam[2]);
+
+    /*
+     * ---- dParam ----
+     *
+     * The donor read these as numbers straight out of dParam. Here a dropdown
+     * holds the chosen text, so each one is matched against the choices the
+     * xmlSnippet declares and turned into the number the algorithm below
+     * expects. The numbers, and which choice maps to which, are the donor's.
+     */
+    const QString method = dp(ftri, 0);
+    if (!method.isEmpty())
+        info.thresholdMethod = (method == QLatin1String("Otsu bright")) ? 1
+                             : (method == QLatin1String("Otsu dark"))   ? 2
+                                                                        : 0;
+
+    const QString side = dp(ftri, 1);
+    if (!side.isEmpty())
+        info.reverseRange = (side == QLatin1String("Outside range")) ? 1 : 0;
+
+    const QString clean = dp(ftri, 2);
+    if (!clean.isEmpty())
+        info.morphMode = (clean == QLatin1String("Remove noise")) ? 1
+                       : (clean == QLatin1String("Fill gaps"))    ? 2
+                                                                  : 0;
+
+    const QString ksize = dp(ftri, 3);
+    if (!ksize.isEmpty())
+        info.kernelSize = (ksize == QLatin1String("Small"))      ? 1
+                        : (ksize == QLatin1String("Large"))      ? 5
+                        : (ksize == QLatin1String("Very large")) ? 7
+                                                                 : 3;
+
+    const QString contrast = dp(ftri, 4);
+    if (!contrast.isEmpty())
+        info.useHistEq = (contrast == QLatin1String("On"));
+
+    const QString prec = dp(ftri, 5);
+    if (!prec.isEmpty())
+        info.precision = (prec == QLatin1String("1 percent")) ? 1 : 0;
+
+    const QString rank = dp(ftri, 6);
+    if (!rank.isEmpty())
+        info.contourRank = (rank == QLatin1String("Second largest")) ? 2
+                         : (rank == QLatin1String("Third largest"))  ? 3
+                         : (rank == QLatin1String("Fourth largest")) ? 4
+                         : (rank == QLatin1String("Fifth largest"))  ? 5
+                                                                     : 1;
+
+    const QString mode = dp(ftri, 7);
+    if (!mode.isEmpty())
+        info.decisionMode = (mode == QLatin1String("Area range")) ? 1 : 0;
+
+    std::cout << "UI PARAMS -> "
+              << "grayMin=" << info.grayMin
+              << " grayMax=" << info.grayMax
+              << " threshMethod=" << info.thresholdMethod
+              << " reverse=" << info.reverseRange
+              << " morph=" << info.morphMode
+              << " k=" << info.kernelSize
+              << " hist=" << info.useHistEq
+              << " precision=" << info.precision
+              << " contourRank=" << info.contourRank
+              << " decisionMode=" << info.decisionMode
+              << " simThr=" << info.similarityThreshold
+              << " minBlobArea=" << info.minBlobArea
+              << " maxBlobArea=" << info.maxBlobArea
+              << "\n";
+
+    double output_val = -1;
+
+    /*
+     * ---- Where to measure ----
+     *
+     * rt is the ROI as it was TAUGHT; the framework does not move it. With the
+     * fixture panel off it is used exactly as drawn, which is what keeps the
+     * measured box in one place when the part does not move.
+     *
+     * With the fixture on, the taught rect is carried through the transform the
+     * fixture pass published. transformRect returns a rotated rectangle, so a
+     * turned part gives the upright box that encloses it -- slightly larger
+     * than what was drawn, which the blob size filter is there to absorb.
+     */
+    cv::Rect effectiveRt = rt;
+    const cv::Rect frame(0, 0, _img.cols, _img.rows);
+
+    if (!is_calib && ftri->use_fixture)
+    {
+        if (!ftri->fixture_found)
+        {
+            if (fixture_binding::boundFixtureExists(ftri))
+            {
+                /*
+                 * The part was looked for and not found. Measuring at the
+                 * taught position would measure whatever happens to be there
+                 * and report it as the part. No defect_count here: the fixture
+                 * feature has already counted the miss.
+                 */
+                cv::putText(OverlayImage,
+                            "Fixture not located - grey area not measured",
+                            cv::Point(20, 30),
+                            cv::FONT_HERSHEY_DUPLEX, 0.8,
+                            cv::Scalar(0, 0, 255), 2);
+                ftri->result = QStringLiteral("Fixture not located - not measured");
+                ftri->decision = false;
+                decision = false;
+                std::cout << "CALLER: fixture enabled but not located - skipped\n";
+                std::cout << "================ END GRAY AREA MATCH CALLER =================\n";
+                return 1;
+            }
+            // Fixture on but the program holds none: behave as if it were off.
+        }
+        else
+        {
+            const FixtureTransform t = fixture_binding::transformOf(ftri);
+            const cv::Rect moved =
+                FixtureLocator::transformRect(t, rt).boundingRect() & frame;
+            if (moved.width > 0 && moved.height > 0)
+                effectiveRt = moved;
+        }
+    }
+
+    if (is_calib)
+    {
+        std::cout << "CALLER: CALIB BRANCH\n";
+
+        output_val = sv_gray_area_calib(_img, effectiveRt, info, OverlayImage);
+
+        int camIdx = std::max(0,
+            std::min(ftri->cam_id - 1,
+                     NoOfCamera_for_subprogram - 1));
+
+        sv_gray_area_calib_archive_arr[camIdx]
+            .sv_gray_area_info1 = info;
+
+        std::cout << "CALIB STORED @ camIdx=" << camIdx
+                  << " masterArea=" << info.masterArea << "\n";
+    }
+    else
+    {
+        std::cout << "CALLER: INFER BRANCH\n";
+
+        int camIdx = std::max(0,
+            std::min(ftri->cam_id - 1,
+                     NoOfCamera_for_subprogram - 1));
+
+        const sv_gray_area_args& calibInfo =
+            sv_gray_area_calib_archive_arr[camIdx]
+                .sv_gray_area_info1;
+
+        // Only master data should come from calibration.
+        // Current UI settings should control threshold, area filter, and decision mode.
+        info.masterArea    = calibInfo.masterArea;
+        info.templateValid = calibInfo.templateValid;
+
+        output_val = sv_gray_area_infer(_img, effectiveRt, info, OverlayImage);
+    }
+
+    /*
+     * The ROI box. This feature is in sv_draws_own_roi, so nothing else draws
+     * one: with a fixture enabled the box that was measured is not the box that
+     * was taught, and drawing the taught one would say the measurement happened
+     * somewhere it did not.
+     */
+    if (!OverlayImage.empty())
+    {
+        if (effectiveRt != rt)
+            cv::rectangle(OverlayImage, rt, cv::Scalar(0, 170, 170), 1);
+        cv::rectangle(OverlayImage, effectiveRt, cv::Scalar(255, 255, 0), 2);
+    }
+
+    // ---- Decision output ----
+    if (info.decisionMode == 1)
+    {
+        // Area range mode:
+        // output_val = measured area in pixels.
+        // UI Min/Max columns decide OK/NG.
+        set_ftri_mparams(output_val, ftri, decision,
+                         is_calib, OUTPUT_PIX);
+    }
+    else
+    {
+        // Similarity mode:
+        // output_val = 1 or -1 from sv_gray_area_infer().
+        // Similarity threshold already decides OK/NG.
+        set_ftri_mparams(output_val, ftri, decision,
+                         is_calib, OUTPUT_TRUE_FALSE);
+    }
+
+    std::cout << "CALLER: output_val=" << output_val
+              << " decision=" << decision << "\n";
+
+    std::cout << "================ END GRAY AREA MATCH CALLER =================\n";
+
+    return 1;
+}
+
+
+}
+
+
+// below is the sample code to use this class in main.cpp; update this code according to your changes
+
+
+/*
+
+
+
+#------------------------ Sample 1. Measure MeasureDimension caller -----------------
+
+#include "sv_gray_area.h"
+double Measure_caller(Mat _img, Rect rt, Mat& OverlayImage, string img_name){
+    Measure(_img, rt, OverlayImage, ns_sv_gray_area::xmlSnippet);
+    return 1;
+}
+
+double MeasureDimension_caller(Mat _img, Rect rt, Mat& OverlayImage, string img_name){
+    MeasureDimension(_img, rt, OverlayImage, ns_sv_gray_area::xmlSnippet);
+    return 1;
+}
+
+
+#------------------------ Sample 2. Individual fn caller -----------------
+
+#include "sv_gray_area.h"
+int templatefn_caller(Mat _img, Rect rt, Mat& OverlayImage, string img_name){
+
+    ns_sv_gray_area::sv_gray_area_args info1;
+    ns_sv_gray_area::templatefn(_img, rt, info1, OverlayImage);
+
+    cvtColor(_img, _img, COLOR_GRAY2BGR);
+    hconcat(_img, OverlayImage, OverlayImage);
+
+    return 1;
+
+}
+
+
+
+*/

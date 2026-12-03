@@ -1,0 +1,286 @@
+{
+  "Template Match": [
+    {
+      "label": "Min Outer Score %",
+      "kind": "num",
+      "default": 85.0,
+      "lo": 0.0,
+      "hi": 100.0
+    },
+    {
+      "label": "Min Inner Score %",
+      "kind": "num",
+      "default": 85.0,
+      "lo": 0.0,
+      "hi": 100.0
+    },
+    {
+      "label": "Line Thickness",
+      "kind": "num",
+      "default": 2.0,
+      "lo": 1.0,
+      "hi": 10.0
+    },
+    {
+      "label": "Inner Search Margin",
+      "kind": "num",
+      "default": 30.0,
+      "lo": 0.0,
+      "hi": 200.0
+    },
+    {
+      "label": "Canny Low",
+      "kind": "num",
+      "default": 50.0,
+      "lo": 1.0,
+      "hi": 255.0
+    },
+    {
+      "label": "Canny High",
+      "kind": "num",
+      "default": 150.0,
+      "lo": 1.0,
+      "hi": 255.0
+    },
+    {
+      "label": "Outer Close Kernel",
+      "kind": "num",
+      "default": 7.0,
+      "lo": 1.0,
+      "hi": 31.0
+    },
+    {
+      "label": "Hu Distance Scale",
+      "kind": "num",
+      "default": 12.0,
+      "lo": 1.0,
+      "hi": 50.0
+    }
+  ],
+  "Color Recognition": [
+    {
+      "label": "Min Score",
+      "kind": "num",
+      "default": 50.0,
+      "lo": 0.0,
+      "hi": 100.0
+    },
+    {
+      "label": "Line Thickness",
+      "kind": "num",
+      "default": 3.0,
+      "lo": 1.0,
+      "hi": 10.0
+    },
+    {
+      "label": "Sensitivity",
+      "kind": "combo",
+      "default": 2.0,
+      "options": [
+        [
+          "Low",
+          0.0
+        ],
+        [
+          "Medium",
+          1.0
+        ],
+        [
+          "High",
+          2.0
+        ]
+      ]
+    },
+    {
+      "label": "Judge Type",
+      "kind": "combo",
+      "default": 0.0,
+      "options": [
+        [
+          "Any Label",
+          0.0
+        ],
+        [
+          "Category Judge",
+          1.0
+        ]
+      ]
+    },
+    {
+      "label": "Category",
+      "kind": "combo",
+      "default": 1.0,
+      "options": [
+        [
+          "Label1",
+          1.0
+        ],
+        [
+          "Label2",
+          2.0
+        ],
+        [
+          "Label3",
+          3.0
+        ],
+        [
+          "Label4",
+          4.0
+        ]
+      ]
+    }
+  ],
+  "Edge Count": [
+    {
+      "label": "Thresh Min",
+      "kind": "num",
+      "default": 150.0,
+      "lo": 0.0,
+      "hi": 255.0
+    },
+    {
+      "label": "Thresh Max",
+      "kind": "num",
+      "default": 255.0,
+      "lo": 0.0,
+      "hi": 255.0
+    },
+    {
+      "label": "Max Quantity",
+      "kind": "num",
+      "default": 10.0,
+      "lo": 1.0,
+      "hi": 100.0
+    },
+    {
+      "label": "OK Edge Count",
+      "kind": "num",
+      "default": 6.0,
+      "lo": 1.0,
+      "hi": 100.0
+    },
+    {
+      "label": "Min Edge Length",
+      "kind": "num",
+      "default": 35.0,
+      "lo": 1.0,
+      "hi": 1000.0
+    },
+    {
+      "label": "Reverse Range",
+      "kind": "combo",
+      "default": 0.0,
+      "options": [
+        [
+          "No",
+          0.0
+        ],
+        [
+          "Yes",
+          1.0
+        ]
+      ]
+    },
+    {
+      "label": "Display Debug",
+      "kind": "combo",
+      "default": 1.0,
+      "options": [
+        [
+          "No",
+          0.0
+        ],
+        [
+          "Yes",
+          1.0
+        ]
+      ]
+    },
+    {
+      "label": "Edge Mode",
+      "kind": "combo",
+      "default": 0.0,
+      "options": [
+        [
+          "Auto",
+          0.0
+        ],
+        [
+          "Outer Polygon",
+          1.0
+        ],
+        [
+          "Parallel Lines",
+          2.0
+        ]
+      ]
+    }
+  ],
+  "Spot Existence": [
+    {
+      "label": "Thresh Min",
+      "kind": "num",
+      "default": 10.0,
+      "lo": 0.0,
+      "hi": 255.0
+    },
+    {
+      "label": "Thresh Max",
+      "kind": "num",
+      "default": 80.0,
+      "lo": 0.0,
+      "hi": 255.0
+    },
+    {
+      "label": "Min Area",
+      "kind": "num",
+      "default": 200.0,
+      "lo": 0.0,
+      "hi": 900000.0
+    },
+    {
+      "label": "Max Area",
+      "kind": "num",
+      "default": 90000.0,
+      "lo": 0.0,
+      "hi": 900000.0
+    },
+    {
+      "label": "Spot count",
+      "kind": "num",
+      "default": 10.0,
+      "lo": 0.0,
+      "hi": 1000.0
+    },
+    {
+      "label": "Reverse Range",
+      "kind": "combo",
+      "default": 1.0,
+      "options": [
+        [
+          "No",
+          0.0
+        ],
+        [
+          "Yes",
+          1.0
+        ]
+      ]
+    },
+    {
+      "label": "Exist OK",
+      "kind": "combo",
+      "default": 1.0,
+      "options": [
+        [
+          "No",
+          0.0
+        ],
+        [
+          "Yes",
+          1.0
+        ]
+      ]
+    }
+  ]
+}
