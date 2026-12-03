@@ -154,6 +154,13 @@ git add -A && git commit -m "Short description of the change"
 git push                                   # send your commits to GitLab
 ```
 
+- On the main development PC, `git push` sends to **both** remotes: the official GitLab project
+  (`gitlab.com/Meghaaverse/smart-vision`) and the GitHub mirror (`github.com/MeghaaVerse/MegaVision-Inspection`).
+  `git pull` always comes from GitLab. To set this up in another clone:
+  ```bash
+  git remote set-url --add --push origin git@gitlab.com:Meghaaverse/smart-vision.git
+  git remote set-url --add --push origin git@github.com:MeghaaVerse/MegaVision-Inspection.git
+  ```
 - Pull before you start work and push when a change builds and works, so two people do not edit the same code
   for days apart.
 - For bigger changes, work on a branch (`git switch -c fixture-improvements`), push it and open a merge request on
