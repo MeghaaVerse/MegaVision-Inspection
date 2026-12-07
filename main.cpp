@@ -1,4 +1,6 @@
 #include <QtWidgets>
+#include <QDoubleValidator>
+#include <limits>
 #include "flow_graph.h"
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -99,7 +101,7 @@ static void clearForm(QFormLayout*form){
 static QWidget* panel(QLayout *layout){auto *w=new QFrame; w->setObjectName("Panel");w->setLayout(layout);return w;}
 
 // ROI lives in backend/roi_geometry.h (shared with the fixture alignment).
-struct DetectionFeature { int instanceId=0; QString name; QString category; int roiId=0; bool enabled=true; bool roiAlignment=false; double minValue=0, maxValue=255; ns_sv_line_detection::Args line; ns_circle_pa::Args circle; QSet<QString> visibleMeasurements; QVector<double> extraParams; cv::Point2f edgeCenter{-1.f,-1.f}; double edgeInner=0.0, edgeOuter=0.0; cv::Rect spotRect; cv::Rect grayRect; int grayMasterArea=0; cv::RotatedRect templateRect; sv_template_match::Master templateMaster; cv::Rect threadRect; QJsonObject threadLimits; cv::Rect contourRect; sv_contour_match::Master contourMaster; cv::RotatedRect ocrRect; cv::RotatedRect codeRect; QStringList textParams; cv::Rect colorRect; std::vector<cv::Rect> colorSamples{cv::Rect()}; sv_color_count::Master colorMaster; sv_color_contrast::Master contrastMaster; sv_color_recognition::Master recognitionMaster; sv_color_patch_count::Master patchMaster; QStringList recognitionNames{"Label 1"}; int recognitionCategory=0; int colorEdit=0; };
+struct DetectionFeature { int instanceId=0; QString name; QString category; int roiId=0; bool enabled=true; bool roiAlignment=false; bool roiLocked=false; double mmPerPixel=-1.0; double minValue=0, maxValue=255; ns_sv_line_detection::Args line; ns_circle_pa::Args circle; QSet<QString> visibleMeasurements; QVector<double> extraParams; cv::Point2f edgeCenter{-1.f,-1.f}; double edgeInner=0.0, edgeOuter=0.0; cv::Rect spotRect; cv::Rect grayRect; int grayMasterArea=0; cv::RotatedRect templateRect; sv_template_match::Master templateMaster; cv::Rect threadRect; QJsonObject threadLimits; cv::Rect contourRect; sv_contour_match::Master contourMaster; cv::RotatedRect ocrRect; cv::RotatedRect codeRect; QStringList textParams; cv::Rect colorRect; std::vector<cv::Rect> colorSamples{cv::Rect()}; sv_color_count::Master colorMaster; sv_color_contrast::Master contrastMaster; sv_color_recognition::Master recognitionMaster; sv_color_patch_count::Master patchMaster; QStringList recognitionNames{"Label 1"}; int recognitionCategory=0; int colorEdit=0; };
 
 static sv_thread_points::Result runThreadPoints(const cv::Mat& image, const DetectionFeature& feature)
 {
@@ -218,18 +220,39 @@ static double calibrationScale(const InspectWindow& w){
         const double k=px>0?mm/px:0.;return std::isfinite(k)&&k>0?k:0.;
     }return 0.;
 }
+static double featureScale(const DetectionFeature& feature,double legacyScale){
+    // Older recipes have no feature override. Zero explicitly displays pixels only.
+    return feature.mmPerPixel<0?legacyScale:feature.mmPerPixel;
+}
+static double sharedPositiveScale(double a,double b){
+    return a>0&&b>0&&std::abs(a-b)<=1e-9*std::max(a,b)?a:0.0;
+}
+
+static double relationshipScale(const DetectionFeature& a,const DetectionFeature& b,double legacyScale){
+    if(a.mmPerPixel>0&&b.mmPerPixel>0)return sharedPositiveScale(a.mmPerPixel,b.mmPerPixel);
+    if(a.mmPerPixel>0)return a.mmPerPixel;
+    if(b.mmPerPixel>0)return b.mmPerPixel;
+    return a.mmPerPixel<0&&b.mmPerPixel<0?legacyScale:0.0;
+}
+
 static int pixelPower(QString unit){
     unit=unit.trimmed().toLower();
-    if(unit=="px2"||unit=="px²"||unit=="px^2"||unit.contains("(px²)")||unit.contains("(px2)")||unit.contains("(px^2)"))return 2;
-    if(unit=="px"||unit.contains("(px)"))return 1;
+    if(unit=="px2"||unit=="px²"||unit=="px^2"||unit.contains("(px²)")||unit.contains("(px2)")||unit.contains("(px^2)")||unit.contains("(pixels²)"))return 2;
+    if(unit=="px"||unit=="pixels"||unit.contains("(px)")||unit.contains("(pixels)"))return 1;
     return 0;
+}
+static QString physicalMeasurementText(double value,int power,double scale){
+    if(power==0||scale<=0)return {};
+    const double converted=value*(power==2?scale*scale:scale);
+    return std::isfinite(converted)?QString::number(converted,'f',6)+(power==2?" mm²":" mm"):QString();
 }
 static QString measurementText(double v,const QString& unit,double scale,int decimals=3){
     if(!std::isfinite(v))return "N/A";
     QString out=QString::number(v,'f',decimals);int power=pixelPower(unit);
     if(!power)return out;
     out+=power==2?" px²":" px";
-    if(scale>0){double converted=v*(power==2?scale*scale:scale);if(std::isfinite(converted))out+=" | "+QString::number(converted,'f',6)+(power==2?" mm²":" mm");}
+    const QString converted=physicalMeasurementText(v,power,scale);
+    if(!converted.isEmpty())out+=" | "+converted;
     return out;
 }
 
@@ -241,6 +264,9 @@ public:
     bool preciseRectHit=false; QColor outlineColor; QString roiLabel;
     std::function<void()> pressed;
     QColor tint; QString label; // optional: the fixture ROI is drawn in its own colour with a caption
+    // Locked (the feature's "Fix ROI" icon): drawn dashed with a caption, cannot be
+    // moved or resized; a press calls lockedPoke so the page can say why.
+    bool locked=false; std::function<void()> lockedPoke;
     explicit ROIItem(const ROI&r):roi(r){setFlags(ItemIsSelectable|ItemIsMovable|ItemSendsGeometryChanges);setPos(r.center);setZValue(4);setAcceptHoverEvents(true);}
     QRectF boundingRect() const override { double extent=std::hypot(roi.width/2,roi.height/2)+42;return QRectF(-extent,-extent,2*extent,2*extent); }
     QPainterPath shape() const override {
@@ -251,15 +277,18 @@ public:
     }
     void paint(QPainter *p,const QStyleOptionGraphicsItem*,QWidget*) override {
         p->setRenderHint(QPainter::Antialiasing);p->save();p->rotate(roi.angle);
-        QColor color=outlineColor.isValid()?outlineColor:(isSelected()?QColor("#ffca28"):(tint.isValid()?tint:QColor("#31ee73")));
-        p->setPen(QPen(color,4,Qt::SolidLine));p->setBrush(Qt::NoBrush);
+        const QColor color=isSelected()?QColor("#1687ff"):
+            outlineColor.isValid()?outlineColor:tint.isValid()?tint:QColor("#31ee73");
+        p->setPen(QPen(color,4,locked?Qt::DashLine:Qt::SolidLine));p->setBrush(Qt::NoBrush);
         QRectF r(-roi.width/2,-roi.height/2,roi.width,roi.height);
+        if(locked){QFont f=p->font();f.setBold(true);f.setPixelSize(std::max(12,int(std::min(roi.width,roi.height)/8)));p->setFont(f);
+            p->drawText(QPointF(r.left()+4,r.bottom()+f.pixelSize()+6),QString::fromUtf8("\u2714 ROI fixed"));}
         if(!label.isEmpty()){QFont f=p->font();f.setBold(true);f.setPixelSize(std::max(12,int(roi.height/14)));p->setFont(f);p->drawText(QPointF(r.left()+6,r.top()-8),label);}
-        if(roi.type<=1) p->drawRect(r);else {p->drawEllipse(r);if(roi.type==3){double iw=std::min(roi.inner,roi.width/2-2); double ih=std::min(roi.inner,roi.height/2-2);p->setPen(QPen(QColor("#3aa0ff"),4));p->drawEllipse(QRectF(-iw,-ih,iw*2,ih*2));}}
+        if(roi.type<=1) p->drawRect(r);else {p->drawEllipse(r);if(roi.type==3){double iw=std::min(roi.inner,roi.width/2-2); double ih=std::min(roi.inner,roi.height/2-2);p->setPen(QPen(isSelected()?color:QColor("#3aa0ff"),4));p->drawEllipse(QRectF(-iw,-ih,iw*2,ih*2));}}
         if(!roiLabel.isEmpty()){
             p->setPen(color);p->drawText(r.topLeft()+QPointF(5,16),roiLabel);
         }
-        if(isSelected()){
+        if(isSelected()&&!locked){
             p->setPen(QPen(Qt::white,1));p->setBrush(color);
             for(QPointF q:handles())p->drawRect(QRectF(q.x()-6,q.y()-6,12,12));
             if(roi.type==3){p->setPen(QPen(QColor("#ff543a"),3));p->setBrush(QColor("#ff543a"));p->drawEllipse(QPointF(roi.inner,0),8,8);}
@@ -267,31 +296,98 @@ public:
         }
         p->restore();
     }
-    QVector<QPointF> handles()const {double x=roi.width/2,y=roi.height/2;return {{-x,-y},{0,-y},{x,-y},{x,0},{x,y},{0,y},{-x,y},{-x,0}};}
+    QVector<QPointF> handles()const {
+        const double x=roi.width/2,y=roi.height/2;
+        const double diagonal=roi.type>=2?std::sqrt(0.5):1.0;
+        return {{-x*diagonal,-y*diagonal},{0,-y},{x*diagonal,-y*diagonal},{x,0},
+                {x*diagonal,y*diagonal},{0,y},{-x*diagonal,y*diagonal},{-x,0}};
+    }
 protected:
-    QVariant itemChange(GraphicsItemChange c,const QVariant &v)override {if(c==ItemPositionHasChanged){roi.center=pos();if(changed && !notifyOnReleaseOnly)changed();if(moving)moving();}return QGraphicsItem::itemChange(c,v);}
+    QVariant itemChange(GraphicsItemChange c,const QVariant &v)override {if(c==ItemPositionHasChanged){roi.center=pos();if(handle_<0)notifyDrag();}return QGraphicsItem::itemChange(c,v);}
     void mousePressEvent(QGraphicsSceneMouseEvent *e)override{
+        if(locked){if(lockedPoke)lockedPoke();e->accept();handle_=-2;return;}
         const bool allowHandles=!preciseRectHit||isSelected();
         if(pressed)pressed();
         QPointF q=e->pos();QTransform rotation;rotation.rotate(-roi.angle);q=rotation.map(q);
-        handle_=-1;auto h=handles();if(allowHandles)for(int k=0;k<h.size();++k)if(QLineF(q,h[k]).length()<12){handle_=k;break;}
-        if(roi.type==1&&QLineF(q,QPointF(0,-roi.height/2-23)).length()<17)handle_=8;
-        if(roi.type==3&&QLineF(q,QPointF(roi.inner,0)).length()<18)handle_=9;
-        if(handle_>=0){e->accept();setSelected(true);return;}QGraphicsItem::mousePressEvent(e);
+        handle_=-1;
+        const auto h=handles();
+        double nearest=std::numeric_limits<double>::infinity();
+        const auto tryHandle=[&](int index,const QPointF& point,double tolerance){
+            const double distance=QLineF(q,point).length();
+            if(distance<tolerance&&distance<nearest){nearest=distance;handle_=index;}
+        };
+        if(allowHandles)
+            for(int k=0;k<h.size();++k)tryHandle(k,h[k],12);
+        if(roi.type==1)tryHandle(8,QPointF(0,-roi.height/2-23),17);
+        if(roi.type==3)tryHandle(9,QPointF(roi.inner,0),18);
+        if(handle_>=0){
+            if(scene()&&!isSelected())scene()->clearSelection();
+            setSelected(true);
+            resizeStart_=roi;
+            pressPosition_=mapToParent(e->pos());
+            if(handle_<8)resizeHandle_=h[handle_];
+            e->accept();
+            return;
+        }
+        QGraphicsItem::mousePressEvent(e);
     }
     void mouseMoveEvent(QGraphicsSceneMouseEvent *e)override{
+        if(locked||handle_==-2){e->accept();return;}
         if(handle_<0){QGraphicsItem::mouseMoveEvent(e);return;}
         if(handle_==9){roi.inner=std::max(3.0,std::min(roi.width/2-3,std::hypot(e->pos().x(),e->pos().y())));update();if(changed && !notifyOnReleaseOnly)changed();if(moving)moving();return;}
         if(handle_==8){roi.angle=std::atan2(e->pos().y(),e->pos().x())*180.0/M_PI+90.0;update();if(changed && !notifyOnReleaseOnly)changed();if(moving)moving();return;}
-        QTransform t;t.rotate(-roi.angle);auto q=t.map(e->pos());
-        prepareGeometryChange();
-        if(handle_!=1 && handle_!=5)roi.width=std::max(12.0,2*std::abs(q.x()));
-        if(handle_!=3 && handle_!=7)roi.height=std::max(12.0,2*std::abs(q.y()));
-        if(roi.type>=2){double d=std::max(roi.width,roi.height);roi.width=roi.height=d;}
-        roi.inner=std::min(roi.inner,roi.width/2-3);update();if(changed && !notifyOnReleaseOnly)changed();if(moving)moving();e->accept();
+        resizeFromHandle(mapToParent(e->pos()));
+        notifyDrag();
+        e->accept();
     }
-    void mouseReleaseEvent(QGraphicsSceneMouseEvent *e)override{handle_=-1;QGraphicsItem::mouseReleaseEvent(e);if(changed)changed();}
-private:int handle_=-1;
+    void mouseReleaseEvent(QGraphicsSceneMouseEvent *e)override{if(locked||handle_==-2){handle_=-1;e->accept();return;}handle_=-1;QGraphicsItem::mouseReleaseEvent(e);if(changed)changed();}
+private:
+    void notifyDrag(){
+        if(changed&&!notifyOnReleaseOnly)changed();
+        if(moving)moving();
+    }
+
+    void resizeFromHandle(const QPointF& pointer){
+        constexpr double minimumSize=12.0;
+        QTransform rotation;
+        rotation.rotate(resizeStart_.angle);
+        const QPointF delta=rotation.inverted().map(pointer-pressPosition_);
+
+        QPointF centreOffset;
+        double width=resizeStart_.width;
+        double height=resizeStart_.height;
+        if(roi.type>=2){
+            const double radius=std::hypot(resizeHandle_.x(),resizeHandle_.y());
+            if(radius<=0)return;
+            const QPointF direction=resizeHandle_/radius;
+            const double diameter=std::max(minimumSize,2*radius+QPointF::dotProduct(delta,direction));
+            // Keep the point across the diameter from the dragged handle fixed.
+            centreOffset=direction*(diameter/2-radius);
+            width=height=diameter;
+        }else{
+            const auto resizeAxis=[minimumSize](double side,double movement,double& length){
+                if(side==0)return 0.0;
+                const double direction=side>0?1.0:-1.0;
+                const double next=std::max(minimumSize,length+direction*movement);
+                const double offset=direction*(next-length)/2;
+                length=next;
+                return offset;
+            };
+            centreOffset.setX(resizeAxis(resizeHandle_.x(),delta.x(),width));
+            centreOffset.setY(resizeAxis(resizeHandle_.y(),delta.y(),height));
+        }
+
+        prepareGeometryChange();
+        roi.width=width;
+        roi.height=height;
+        if(roi.type==3)roi.inner=std::min(resizeStart_.inner,width/2-3);
+        setPos(resizeStart_.center+rotation.map(centreOffset));
+        update();
+    }
+
+    int handle_=-1;
+    ROI resizeStart_;
+    QPointF pressPosition_,resizeHandle_;
 };
 
 class ShieldItem:public QGraphicsPolygonItem {
@@ -327,19 +423,33 @@ public:
         auto im=qimage(m);
         const bool sameSize=hasImage_ && !im.isNull() && lastSize_==im.size();
         scene_->clear();items.clear();
-        if(im.isNull()){hasImage_=false;return;}
+        if(im.isNull()){hasImage_=false;scene_->setSceneRect(QRectF());return;}
         scene_->addPixmap(QPixmap::fromImage(im));
         scene_->setSceneRect(QRectF(0,0,im.width(),im.height()));
-        if(!preserveView || !sameSize){manualZoom_=false;fitInView(scene_->sceneRect(),Qt::KeepAspectRatio);}
+        if(!preserveView || !sameSize || fitRegionChanged_)fitImage();
         lastSize_=im.size();hasImage_=true;
     }
     ROIItem* addROI(const ROI&r){auto *o=new ROIItem(r);scene_->addItem(o);items.push_back(o);return o;}
     QVector<ROIItem*> items;
+    // The scene (a child) is deleted after this view's members: without this its
+    // selectionChanged reaches handlers that read the already-destroyed items list.
+    ~ImageView()override{if(scene_)scene_->blockSignals(true);}
     void zoom(double factor){manualZoom_=true;scale(factor,factor);}
-    void fitImage(){manualZoom_=false;if(!scene_->sceneRect().isEmpty())fitInView(scene_->sceneRect(),Qt::KeepAspectRatio);}
-protected:void resizeEvent(QResizeEvent*e)override{QGraphicsView::resizeEvent(e);if(scene_&&!scene_->sceneRect().isEmpty()&& !manualZoom_)fitInView(scene_->sceneRect(),Qt::KeepAspectRatio);}
+    void setFitRegion(const QRectF& region=QRectF()){
+        if(fitRegion_==region)return;
+        fitRegion_=region;
+        fitRegionChanged_=true;
+    }
+    void fitImage(){
+        manualZoom_=false;
+        fitRegionChanged_=false;
+        const QRectF sceneBounds=scene_->sceneRect();
+        const QRectF bounds=fitRegion_.intersected(sceneBounds);
+        if(!sceneBounds.isEmpty())fitInView(bounds.isEmpty()?sceneBounds:bounds,Qt::KeepAspectRatio);
+    }
+protected:void resizeEvent(QResizeEvent*e)override{QGraphicsView::resizeEvent(e);if(scene_&&!manualZoom_)fitImage();}
     void wheelEvent(QWheelEvent*e)override{manualZoom_=true;scale(e->angleDelta().y()>0?1.13:1/1.13,e->angleDelta().y()>0?1.13:1/1.13);}
-private:QGraphicsScene*scene_{};bool manualZoom_=false,hasImage_=false;QSize lastSize_;
+private:QGraphicsScene*scene_{};bool manualZoom_=false,hasImage_=false;QSize lastSize_;QRectF fitRegion_;bool fitRegionChanged_=false;
 };
 // Character boxes drawn by hand over the straightened OCR row (Teach tab). Drag on
 // empty space to draw a box, drag a box to move it, drag its edges or corners to
@@ -461,12 +571,42 @@ struct HelpBrowser:QTextBrowser{
 
 class Wizard:public QMainWindow{
 public:
+    // Scenes emit selectionChanged while their items are deleted at shutdown;
+    // the handlers then touch lists and widgets that are already gone.
+    ~Wizard()override{for(auto*s:findChildren<QGraphicsScene*>())s->blockSignals(true);}
     Wizard(){setAcceptDrops(true);setWindowTitle("Vision Inspection Setup — Qt Widgets");
         // 1500x900 (scaled) when the screen has room, otherwise the screen's usable area.
         {QSize want(S(1500),S(900));if(const QScreen*scr=QGuiApplication::primaryScreen())want=want.boundedTo(scr->availableGeometry().size());resize(want);}auto*c=new QWidget;setCentralWidget(c);auto*root=new QVBoxLayout(c);root->setContentsMargins(S(16),S(12),S(16),S(14));
-        auto *top=new QLabel("VISION INSPECTION SETUP");top->setObjectName("Brand");root->addWidget(top);
-        stepLabel_=new QLabel;stepLabel_->setAlignment(Qt::AlignCenter);
-        auto* stepRow=new QHBoxLayout;stepRow->addWidget(stepLabel_,1);
+        auto* header=new QHBoxLayout;
+        auto* top=new QLabel("VISION INSPECTION SETUP");
+        top->setObjectName("Brand");
+        header->addWidget(top,1);
+        editingLabel_=new QLabel;
+        header->addWidget(editingLabel_);
+        root->addLayout(header);
+
+        auto* stepRow=new QHBoxLayout;
+        stepRow->setSpacing(S(4));
+        stepRow->addStretch();
+        auto* pageGroup=new QButtonGroup(this);
+        pageGroup->setExclusive(true);
+        const QStringList pageNames={"Login","Import Image","Flowchart Design","ROI Selection",
+                                     "Preprocessing","Detection + Relationships","Run Mode"};
+        for(int index:{0,2,1,3,4,5,6}){
+            auto* step=new QPushButton(pageNames[index]);
+            step->setObjectName("PageStep");
+            step->setCheckable(true);
+            step->setAutoDefault(false);
+            step->setCursor(Qt::PointingHandCursor);
+            step->setToolTip(QString("Open %1").arg(pageNames[index]));
+            pageGroup->addButton(step,index);
+            pageSteps_[index]=step;
+            stepRow->addWidget(step);
+            connect(step,&QPushButton::clicked,this,[this,index]{
+                if(index!=page_)navigate(index);
+            });
+        }
+        stepRow->addStretch();
         auto* pageInfo=btn("i  Page Help");pageInfo->setToolTip("Instructions for the current page");
         pageInfo->setAccessibleName("Current page instructions");
         pageInfo->setStyleSheet("QPushButton { color: #0868dc; font-weight: bold; }");
@@ -477,7 +617,12 @@ public:
         auto*nav=new QHBoxLayout;root->addLayout(nav);prev_=btn("◀  Previous");next_=btn("Next  ▶",true);prev_->setMinimumWidth(S(145));next_->setMinimumWidth(S(180));next_->setMinimumHeight(S(49));nav->addWidget(prev_);nav->addStretch();nav->addWidget(next_);
         connect(prev_,&QPushButton::clicked,this,[this]{navigate(page_==6||page_==1?2:page_==2?0:page_==3?1:page_-1);});connect(next_,&QPushButton::clicked,this,[this]{if(page_==0&&userEdit_->text().trimmed().isEmpty()){QMessageBox::information(this,"Login","Enter an operator name.");return;}if(page_==1&&(!sourceExists(importSource_)||imageSources_[importSource_].raw.empty())){QMessageBox::information(this,"Import","Import an image first.");return;}if(page_==0){navigate(2);return;}if(page_==1){navigate(3);return;}if(page_==6){saveProject();return;}if(page_==2){editFlowSettings();return;}if(page_==5){for(const auto&n:flow_.nodes)if(n.type=="Inspection"&&n.window==active_)flowSelected_=n.id;navigate(2);return;}navigate(page_+1);});
         windows_.push_back({"Block 1","",true,{},{}});flow_.reset(1);navigate(0);
-        setStyleSheet(scaledStyle(R"(QWidget{font-family:'DejaVu Sans';font-size:12px;color:#1b2d46;background:#f4f7fb}QFrame#Panel{background:white;border:1px solid #dfe7f1;border-radius:10px}QFrame#Panel QLabel,QFrame#Panel QCheckBox,QFrame#Panel QSpinBox,QFrame#Panel QDoubleSpinBox,QFrame#Panel QLineEdit,QFrame#Panel QComboBox,QFrame#Panel QListWidget,QFrame#Panel QTreeWidget{background:white}QPushButton{background:#edf3fa;border:1px solid #cdd9e8;border-radius:6px;padding:7px 11px}QPushButton:hover{background:#dceafa}QPushButton[primary="true"]{background:#0868dc;color:white;font-weight:bold;border:1px solid #0868dc}QPushButton[primary="true"]:hover{background:#005ac7}QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox,QListWidget,QTreeWidget{background:white;border:1px solid #cfd9e6;border-radius:5px;padding:4px}QLabel#Brand{font-weight:bold;font-size:19px;color:#11233e}QLabel#PageTitle{font-weight:bold;font-size:20px;color:#132a47}QLabel#ImageDisplay{background:#20252c;color:#cedbed;border-radius:6px}QListWidget::item:selected{background:#d8eaff;color:#123f82})"));
+        setStyleSheet(scaledStyle(R"(QWidget{font-family:'DejaVu Sans';font-size:12px;color:#1b2d46;background:#f4f7fb}QFrame#Panel{background:white;border:1px solid #dfe7f1;border-radius:10px}QFrame#Panel QLabel,QFrame#Panel QCheckBox,QFrame#Panel QSpinBox,QFrame#Panel QDoubleSpinBox,QFrame#Panel QLineEdit,QFrame#Panel QComboBox,QFrame#Panel QListWidget,QFrame#Panel QTreeWidget{background:white}QPushButton{background:#edf3fa;border:1px solid #cdd9e8;border-radius:6px;padding:7px 11px}QPushButton:hover{background:#dceafa}
+QPushButton#PageStep{background:transparent;border:1px solid transparent;border-radius:6px;padding:6px 7px}
+QPushButton#PageStep:hover{background:#e2efff;color:#0759b5;border-color:#b9d6f7}
+QPushButton#PageStep:focus{border-color:#6ca7e7}
+QPushButton#PageStep:checked{background:#d8eaff;border-color:#afcff3;color:#074c97;font-weight:bold}
+QPushButton#PageStep:checked:hover{background:#cae2ff}QPushButton[primary="true"]{background:#0868dc;color:white;font-weight:bold;border:1px solid #0868dc}QPushButton[primary="true"]:hover{background:#005ac7}QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox,QListWidget,QTreeWidget{background:white;border:1px solid #cfd9e6;border-radius:5px;padding:4px}QLabel#Brand{font-weight:bold;font-size:19px;color:#11233e}QLabel#PageTitle{font-weight:bold;font-size:20px;color:#132a47}QLabel#ImageDisplay{background:#20252c;color:#cedbed;border-radius:6px}QListWidget::item:selected{background:#d8eaff;color:#123f82})"));
     }
 private:
     struct ImageSource { QString name,path; int crop=0; cv::Mat raw; cv::Mat working; };
@@ -498,6 +643,25 @@ private:
     void useBlockImage(){if(active_<0||active_>=windows_.size())return;int id=windows_[active_].imageSourceId;if(!sourceExists(id)){original_.release();return;}auto&src=imageSources_[id];if(src.working.empty()&&!src.raw.empty())src.working=cropSource(src.raw,src.crop);original_=src.working;}
     void showImportSource(int id){if(!sourceExists(id))return;importSource_=id;auto &src=imageSources_[id];source_=src.raw;imagePath_=src.path;{QSignalBlocker b(importCrop_);importCrop_->setCurrentIndex(src.crop);}applyImportCrop();if(!imagePath_.isEmpty())syncFolder(imagePath_);else{folderFiles_.clear();folderIndex_=-1;updateFolderNav();}}
     QVector<InspectWindow> windows_;cv::Mat source_,original_,preview_;QString imagePath_;int active_=0,page_=0,nextRoiId_=1;int activeROI_=0;
+    struct FlowEdit final : QUndoCommand {
+        struct IndexedEdge { int index; FlowEdge edge; };
+        QVector<IndexedEdge> edges;
+        int nodeIndex=-1;
+        FlowNode node;
+        InspectWindow inspection;
+        bool addition=false;
+        bool alreadyApplied=false;
+        std::function<void(FlowEdit&,bool)> apply;
+        void redo() override {
+            if(alreadyApplied){
+                alreadyApplied=false;
+                return;
+            }
+            apply(*this,addition);
+        }
+        void undo() override { apply(*this,!addition); }
+    };
+    QUndoStack flowHistory_;
     FlowGraph flow_; QGraphicsScene* flowScene_{}; FlowCanvas* flowView_{}; QComboBox *flowFrom_{},*flowTo_{},*flowPort_{}; QListWidget* flowLinks_{}; QLabel* flowInfo_{}; int flowSelected_=0; bool flowDrawing_=false; QHash<int,FlowItem*> flowItems_; QVector<QGraphicsItem*> flowArrows_; QHash<int,int> flowStates_; QHash<int,double> flowValues_; QHash<int,vision_rel::Geometry> flowGeometry_; QHash<int,cv::Mat> flowOverlays_; QComboBox* flowReview_{}; bool flowRun_=false; bool stepFlow_=false; bool flowInspectionFault_=false; int nextDetectionId_=1; int nextRelationshipId_=1;
     bool syncingDetectionSelection_ = false; QTabWidget* detectionTabs_{};
     // Deep Learning: a model's FIRST run loads it into every engine (CUDA, ONNX
@@ -506,7 +670,7 @@ private:
     // re-entering while the screen is repainted before that load.
     QSet<QString> dlLoaded_;
     bool dlLoading_ = false;
-    QStackedWidget*stack_{};QLabel*stepLabel_{};QPushButton*prev_{},*next_{};QLineEdit*userEdit_{},*projectEdit_{};QLabel*fileMeta_{},*importPreview_{};QListWidget*windowList_{},*roiList_{},*pipelineList_{};QLineEdit*windowName_{};QTextEdit*windowDesc_{};QCheckBox*windowEnabled_{},*autoPreview_{};QComboBox*importCrop_{};QSpinBox*windowCount_{},*multiCount_{},*roiInner_{};QComboBox*roiWindowCombo_{},*prepWindowCombo_{},*prepRoiCombo_{},*category_{},*operation_{};ImageView*windowImage_{},*roiImage_{};QLabel*rawPreview_{},*outPreview_{},*pipelineStatus_{};QFormLayout*parameterForm_{};QTimer*timer_{};QComboBox*detWindow_{},*detRoi_{},*detCategory_{};QLineEdit*detSearch_{};QListWidget*detCatalog_{},*detAdded_{};QLabel*detStatus_{};QFormLayout*detParams_{};QDoubleSpinBox*pixelMm_{}; ImageView*detLineView_{}; QLabel*detLineResult_{}; QTimer*detLineTimer_{}; QTableWidget*measurementTable_{}; QComboBox*relWindow_{},*relA_{},*relB_{}; QListWidget*relPairs_{};QTableWidget*relTable_{};ImageView*relImage_{};QLabel*relStatus_{};bool refreshingRel_=false; QComboBox*runWindow_{};QTableWidget*runTable_{};ImageView*runImage_{};QLabel*runStatus_{};QCheckBox*runRelations_{};QStringList runFiles_;int runIndex_=0; QHash<int,vizalg::Model> trainedModels_;
+    QStackedWidget*stack_{};QLabel*editingLabel_{};QPushButton*pageSteps_[7]{};QPushButton*prev_{},*next_{};QLineEdit*userEdit_{},*projectEdit_{};QLabel*fileMeta_{},*importPreview_{};QListWidget*windowList_{},*roiList_{},*pipelineList_{};QLineEdit*windowName_{};QTextEdit*windowDesc_{};QCheckBox*windowEnabled_{},*autoPreview_{};QComboBox*importCrop_{};QSpinBox*windowCount_{},*multiCount_{},*roiInner_{};QComboBox*roiWindowCombo_{},*prepWindowCombo_{},*prepRoiCombo_{},*category_{},*operation_{};ImageView*windowImage_{},*roiImage_{};ImageView*rawPreview_{},*outPreview_{};QLabel*pipelineStatus_{};QFormLayout*parameterForm_{};QTimer*timer_{};QComboBox*detWindow_{},*detRoi_{},*detCategory_{};QLineEdit*detSearch_{};QListWidget*detCatalog_{},*detAdded_{};QLabel*detStatus_{};QFormLayout*detParams_{};QDoubleSpinBox*pixelMm_{}; ImageView*detLineView_{}; QLabel*detLineResult_{}; QTimer*detLineTimer_{}; QTableWidget*measurementTable_{}; QComboBox*relWindow_{},*relA_{},*relB_{}; QListWidget*relPairs_{};QTableWidget*relTable_{};ImageView*relImage_{};QLabel*relStatus_{};bool refreshingRel_=false; QComboBox*runWindow_{};QTableWidget*runTable_{};ImageView*runImage_{};QLabel*runStatus_{};QCheckBox*runRelations_{};QStringList runFiles_;int runIndex_=0; QHash<int,vizalg::Model> trainedModels_;
     // OCR Tool panel (Tools page): Settings + Teach tabs.
     struct OcrTeachUi{QJsonObject preview;QStringList labels;QSet<int> confirmed;int featureIndex=-1;
         QLineEdit*expected{},*library{},*operatorName{},*placement{},*session{};QCheckBox*single{},*fromFailure{};
@@ -514,7 +678,8 @@ private:
         QTableWidget*cells{},*perLabel{};QListWidget*glyphs{};QPushButton*store{};
         QLabel*manualLine{},*storeWhy{};QPushButton*autoCut{};
         // Step-by-step layout: the step bar, one status banner, Back / Next.
-        QStackedWidget*steps{};QVector<QPushButton*> stepButtons;QLabel*banner{};QWidget*sink{};QPushButton*next{},*back{};int cutSerial=0;};
+        QStackedWidget*steps{};QVector<QPushButton*> stepButtons;QLabel*banner{};QWidget*sink{};QPushButton*next{},*back{};QLabel*stepOf{};QWidget*nav{};int cutSerial=0;};
+    QWidget*detParamBox_{},*detRightPanel_{},*detParamFooter_{};QVBoxLayout*detMiddleLayout_{};QSplitter*detBody_{};bool toolWindowOpen_=false;   // the feature tool window
     OcrTeachUi ocrTeach_;bool ocrTeachActive_=false;std::unique_ptr<sv_ocr_tool::Teacher> ocrTeacher_;
     // What the operator typed in Teach, and which tab was open, per OCR Tool -- kept
     // while they go to the Import page to change the image and come back.
@@ -527,8 +692,8 @@ private:
     // Image folder navigation on the Import page.
     QString folderDir_;QStringList folderFiles_;int folderIndex_=-1;QPushButton*folderPrev_{},*folderNext_{};QLabel*folderPos_{};
     // Fixture panel on the ROI Selection page.
-    QPushButton*fixAdd_{},*fixTeach_{},*fixDelete_{},*fixTest_{};QLabel*fixPreview_{},*fixPreviewHint_{},*fixPreviewChips_{};QButtonGroup*fixPreviewModes_{};QTimer*fixPreviewTimer_{};int fixPreviewMode_=0;cv::Rect fixPreviewRoi_;sv_fixture::Preview fixPreviewData_;QComboBox*fixMethod_{};QWidget*fixClassic_{};QCheckBox*fixEnabled_{},*fixGradient_{},*fixPatch_{},*fixSymmetric_{};QDoubleSpinBox*fixMinScore_{},*fixAngle_{},*fixMargin_{};QSpinBox*fixThreshold_{};QComboBox*fixKernel_{};QLabel*fixStatus_{};QWidget*fixSettings_{};
-    void navigate(int index){if(index<0||index>6)return;page_=index;if(index==1){if(active_<0||active_>=windows_.size())return;importSource_=windows_[active_].imageSourceId;showImportSource(importSource_);}if(index>=3&&index<=5)useBlockImage();stack_->setCurrentIndex(index);QStringList labels={"Login","Import Image","Flowchart Design","ROI Selection","Preprocessing","Detection + Relationships","Run Mode"};QVector<int> order{0,2,1,3,4,5,6};QString text;for(int k=0;k<order.size();++k){int i=order[k];text+=QString("%1 %2 %3").arg(i==index?"●":k<order.indexOf(index)?"✓":"○").arg(labels[i]).arg(k<6?"    ━    ":"");}if((index==1||(index>=3&&index<=5))&&active_>=0&&active_<windows_.size())text+="    |    Editing: "+windows_[active_].name;stepLabel_->setText(text);prev_->setEnabled(index>0);prev_->setText(index==1||index==6?"◀  Return to Flowchart":"◀  Previous");next_->setText(index==6?"Finish / Save Project  ▶":index==5?"Done / Return to Flowchart  ▶":index==2?"Configure Block  ▶":"Next  ▶");if(index==2){if(flow_.node(flowSelected_)&&flow_.node(flowSelected_)->type=="Inspection")for(const auto&n:flow_.nodes)if(n.type=="Inspection"&&n.window==active_)flowSelected_=n.id;refreshWindows();}if(index==3)refreshROIPage();if(index==4)refreshPrepPage();if(index==5)refreshDetectionPage();if(index==6)refreshRunMode();}
+    QPushButton*fixAdd_{},*fixTeach_{},*fixDelete_{},*fixTest_{};QLabel*fixPreview_{},*fixPreviewHint_{},*fixPreviewChips_{};QButtonGroup*fixPreviewModes_{};QTimer*fixPreviewTimer_{};int fixPreviewMode_=0;cv::Rect fixPreviewRoi_;sv_fixture::Preview fixPreviewData_;bool fixCheckMuted_=false,fixCheckOpen_=false;QString fixCheckLast_;qint64 fixCheckLastMs_=0;QComboBox*fixMethod_{};QWidget*fixClassic_{};QCheckBox*fixEnabled_{},*fixGradient_{},*fixPatch_{},*fixSymmetric_{};QDoubleSpinBox*fixMinScore_{},*fixAngle_{},*fixMargin_{};QSpinBox*fixThreshold_{};QComboBox*fixKernel_{};QLabel*fixStatus_{};QWidget*fixSettings_{};
+    void navigate(int index){if(index<0||index>6)return;page_=index;if(index==1){if(active_<0||active_>=windows_.size())return;importSource_=windows_[active_].imageSourceId;showImportSource(importSource_);}if(index>=3&&index<=5)useBlockImage();stack_->setCurrentIndex(index);pageSteps_[index]->setChecked(true);const bool editing=(index==1||(index>=3&&index<=5))&&active_>=0&&active_<windows_.size();editingLabel_->setText(editing?QString("Editing: %1").arg(windows_[active_].name):QString());prev_->setEnabled(index>0);prev_->setText(index==1||index==6?"◀  Return to Flowchart":"◀  Previous");next_->setText(index==6?"Finish / Save Project  ▶":index==5?"Done / Return to Flowchart  ▶":index==2?"Configure Block  ▶":"Next  ▶");if(index==2){if(flow_.node(flowSelected_)&&flow_.node(flowSelected_)->type=="Inspection")for(const auto&n:flow_.nodes)if(n.type=="Inspection"&&n.window==active_)flowSelected_=n.id;refreshWindows();}if(index==3)refreshROIPage();if(index==4)refreshPrepPage();if(index==5)refreshDetectionPage();if(index==6)refreshRunMode();}
     // Each page sits in a scroll area: on a screen smaller than the page's
     // minimum size (e.g. 1280x720) scrollbars appear instead of the window
     // growing past the screen edge. On a large screen nothing changes.
@@ -547,7 +712,74 @@ private:
             .arg(original_.cols).arg(original_.rows).arg(QFileInfo(imagePath_).size()/1024));
         if(importPreview_)setPic(importPreview_,original_);
     }
-    void loadImage(const QString&path){auto src=decodeSource(path);if(src.empty()){QMessageBox::warning(this,"Open Image","Cannot decode this image.");return;}auto &item=imageSources_[importSource_];item.raw=src;item.working.release();item.path=path;item.name=windows_[active_].name+" image";for(auto&w:windows_)if(w.imageSourceId==importSource_)w.fixture.infoValid=false;runFiles_.clear();flowStates_.clear();flowOverlays_.clear();flowValues_.clear();flowGeometry_.clear();showImportSource(importSource_);}
+    void loadImage(const QString&path){auto src=decodeSource(path);if(src.empty()){QMessageBox::warning(this,"Open Image","Cannot decode this image.");return;}auto &item=imageSources_[importSource_];item.raw=src;item.working.release();item.path=path;item.name=windows_[active_].name+" image";for(auto&w:windows_)if(w.imageSourceId==importSource_)w.fixture.infoValid=false;runFiles_.clear();flowStates_.clear();flowOverlays_.clear();flowValues_.clear();flowGeometry_.clear();showImportSource(importSource_);
+        QTimer::singleShot(0,this,[this,name=QFileInfo(path).fileName()]{checkImageForFixture(original_,name,false);});}
+
+    // ---------------- Fixture image check ----------------
+    // Every new image for a block that has a fixture is checked: lighting in
+    // the fixture box, contrast, overexposure, focus and, once taught, whether
+    // the fixture still finds the part. Any problem opens one popup.
+    // Called for imported and folder images. A live camera frame calls it with
+    // live=true: the same problems are then shown at most every 15 s.
+    static cv::Mat greyForCheck(const cv::Mat& img){
+        cv::Mat g;if(img.empty())return g;
+        if(img.channels()==1)g=img.clone();else cv::cvtColor(img,g,img.channels()==4?cv::COLOR_BGRA2GRAY:cv::COLOR_BGR2GRAY);
+        if(g.depth()==CV_16U)g.convertTo(g,CV_8U,1.0/256);else if(g.depth()!=CV_8U)cv::normalize(g,g,0,255,cv::NORM_MINMAX,CV_8U);
+        return g;}
+    static double focusScore(const cv::Mat& grey){   // variance of the Laplacian: higher = sharper
+        if(grey.empty())return 0;cv::Mat g=grey;const double side=std::max(g.cols,g.rows);
+        if(side>1200)cv::resize(grey,g,cv::Size(),1200/side,1200/side,cv::INTER_AREA);
+        cv::Mat lap;cv::Laplacian(g,lap,CV_64F);cv::Scalar m,sd;cv::meanStdDev(lap,m,sd);return sd[0]*sd[0];}
+    QStringList fixtureImageProblems(const cv::Mat& img,const InspectWindow& w){
+        QStringList out;const auto&fx=w.fixture;
+        const cv::Mat g=greyForCheck(img);if(g.empty())return out;
+        const cv::Rect box=fx.roi&cv::Rect(0,0,g.cols,g.rows);
+        const cv::Mat part=box.area()>0?g(box):g;
+        cv::Scalar mean,sd;cv::meanStdDev(part,mean,sd);
+        const double white=100.0*cv::countNonZero(part>=250)/part.total();
+        const bool taught=fx.taught();
+        cv::Mat ref;cv::Scalar refMean,refSd;
+        if(taught){ref=greyForCheck(fx.model.reference);const cv::Rect rb=fx.model.roi&cv::Rect(0,0,ref.cols,ref.rows);if(rb.area()>0)cv::meanStdDev(ref(rb),refMean,refSd);}
+        if(taught&&(img.cols!=fx.model.reference.cols||img.rows!=fx.model.reference.rows))
+            out<<QString("The image is %1 × %2 px, the teach image was %3 × %4 px. A different camera, lens or crop? The fixture was taught at the other size.")
+                 .arg(img.cols).arg(img.rows).arg(fx.model.reference.cols).arg(fx.model.reference.rows);
+        if(mean[0]<40)out<<QString("Too dark in the fixture box (brightness %1 of 255). Add light or open the aperture.").arg(int(mean[0]));
+        else if(mean[0]>215)out<<QString("Too bright in the fixture box (brightness %1 of 255). Reduce light or exposure.").arg(int(mean[0]));
+        else if(taught&&refSd[0]>0&&std::abs(mean[0]-refMean[0])>45)
+            out<<QString("Lighting changed: the fixture box is %1 than in the teach image (brightness %2, teach %3).")
+                 .arg(mean[0]<refMean[0]?"darker":"brighter").arg(int(mean[0])).arg(int(refMean[0]));
+        if(white>35)out<<QString("%1% of the fixture box is pure white (overexposed). Detail there is lost.").arg(int(white));
+        if(sd[0]<12)out<<"Very low contrast in the fixture box: the part hardly stands out from the background.";
+        if(taught){const double focus=focusScore(g),rf=focusScore(ref);
+            if(rf>0&&focus<0.45*rf)out<<QString("Blurrier than the teach image (sharpness %1% of the teach image). Check the focus and that the part is not moving.").arg(int(std::lround(100*focus/rf)));}  // no absolute focus test: sharpness depends on the part and the camera
+        if(taught&&w.fixture.enabled&&out.isEmpty()){   // the image looks fine: does the fixture still find the part?
+            auto model=fx.model;   // copy: locate builds its locator lazily
+            const auto r=sv_fixture::locate(img,fx.settings,model,orientationJudge(w,img));
+            if(!r.found)out<<"The fixture did not find the part in this image"+(r.message.empty()?QString("."):": "+QString::fromStdString(r.message).toHtmlEscaped());}
+        return out;}
+    void checkImageForFixture(const cv::Mat& img,const QString& source,bool live){
+        if(fixCheckMuted_||fixCheckOpen_||img.empty()||active_<0||active_>=windows_.size())return;
+        const InspectWindow& w=windows_[active_];if(!w.fixture.defined)return;
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        QStringList problems;try{problems=fixtureImageProblems(img,w);}catch(...){}
+        QApplication::restoreOverrideCursor();
+        if(problems.isEmpty()){fixCheckLast_.clear();return;}
+        const QString sig=problems.join('|');const qint64 now=QDateTime::currentMSecsSinceEpoch();
+        if(live&&sig==fixCheckLast_&&now-fixCheckLastMs_<15000)return;
+        fixCheckLast_=sig;fixCheckLastMs_=now;
+        QString html="<b>The fixture needs a good image.</b> "+QString(live?"The camera image":"This image")+
+            (source.isEmpty()?QString():" (<i>"+source.toHtmlEscaped()+"</i>)")+" may not be good enough:<ul>";
+        for(const auto&p:problems)html+="<li>"+p+"</li>";
+        html+=QString("</ul>")+(w.fixture.taught()?"Fix the lighting or focus, or use another image. If the setup itself changed, teach the fixture again."
+                                                 :"Fix the lighting or focus before you teach, or teach on another image.")+
+            "<br>The <b>&#9432; Setup guide</b> shows what a good fixture image looks like.";
+        QMessageBox box(QMessageBox::Warning,"Fixture - check the image",html,QMessageBox::Ok,this);
+        box.setTextFormat(Qt::RichText);
+        auto*guide=box.addButton("Open Setup guide",QMessageBox::HelpRole);
+        auto*mute=new QCheckBox("Don't show this again until the program restarts");box.setCheckBox(mute);
+        fixCheckOpen_=true;box.exec();fixCheckOpen_=false;
+        if(mute->isChecked())fixCheckMuted_=true;
+        if(box.clickedButton()==guide)showFixtureHelp();}
 
 
     // ---------------- Image folder (Import page) ----------------
@@ -580,17 +812,152 @@ private:
         nav->addStretch();nav->addWidget(folderPrev_);nav->addWidget(folderPos_,1);nav->addWidget(folderNext_);nav->addStretch();
         connect(folderPrev_,&QPushButton::clicked,this,[this]{stepFolder(-1);});connect(folderNext_,&QPushButton::clicked,this,[this]{stepFolder(+1);});
         updateFolderNav();
-        auto*controls=new QHBoxLayout;r->addLayout(controls);auto*b=btn("📁  Browse Image",true);auto*folder=btn("📂  Browse Folder",true);folder->setToolTip("Choose a folder of images; step through it with Previous / Next");auto*clear=btn("Clear");controls->addStretch();controls->addWidget(b);controls->addWidget(folder);controls->addWidget(clear);controls->addStretch();connect(b,&QPushButton::clicked,this,[this]{auto path=QFileDialog::getOpenFileName(this,"Import Image",QString(),"Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp *.pgm *.ppm);;All Files (*)");if(!path.isEmpty())loadImage(path);});
-        connect(folder,&QPushButton::clicked,this,[this]{
-            const QString dir=QFileDialog::getExistingDirectory(this,"Import Image Folder",folderDir_);if(dir.isEmpty())return;
-            const QStringList files=folderImages(dir);
-            if(files.isEmpty()){QMessageBox::information(this,"Import Folder","No images (PNG, JPG, BMP, TIFF, WebP) in this folder.");return;}
-            loadImage(QDir(dir).filePath(files.first()));});connect(clear,&QPushButton::clicked,this,[this]{imageSources_[importSource_].raw.release();imageSources_[importSource_].working.release();imageSources_[importSource_].path.clear();imagePath_.clear();runFiles_.clear();flowStates_.clear();flowOverlays_.clear();flowValues_.clear();flowGeometry_.clear();windows_[active_].fixture.infoValid=false;source_.release();original_.release();fileMeta_->setText("No image selected");importPreview_->setPixmap(QPixmap());importPreview_->setText("Choose an image");folderFiles_.clear();folderIndex_=-1;updateFolderNav();});}
+        auto*controls=new QHBoxLayout;r->addLayout(controls);auto*b=btn("📁  Browse Image",true);auto*clear=btn("Clear");controls->addStretch();controls->addWidget(b);controls->addWidget(clear);controls->addStretch();connect(b,&QPushButton::clicked,this,[this]{auto path=QFileDialog::getOpenFileName(this,"Import Image",QString(),"Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp *.pgm *.ppm);;All Files (*)");if(!path.isEmpty())loadImage(path);});
+        connect(clear,&QPushButton::clicked,this,[this]{imageSources_[importSource_].raw.release();imageSources_[importSource_].working.release();imageSources_[importSource_].path.clear();imagePath_.clear();runFiles_.clear();flowStates_.clear();flowOverlays_.clear();flowValues_.clear();flowGeometry_.clear();windows_[active_].fixture.infoValid=false;source_.release();original_.release();fileMeta_->setText("No image selected");importPreview_->setPixmap(QPixmap());importPreview_->setText("Choose an image");folderFiles_.clear();folderIndex_=-1;updateFolderNav();});}
     QString flowName(const FlowNode& n)const{return n.type=="Inspection"&&n.window>=0&&n.window<windows_.size()?windows_[n.window].name:n.name;}
-    void drawFlowEdges(){for(auto* item:flowArrows_){flowScene_->removeItem(item);delete item;}flowArrows_.clear();for(const auto&e:flow_.edges){if(!flowItems_.contains(e.from)||!flowItems_.contains(e.to))continue;auto a=flowItems_[e.from]->pos()+QPointF(e.port=="OK"?45:e.port=="NG"?135:90,62),b=flowItems_[e.to]->pos()+QPointF(90,0);QPainterPath p(a);double mid=(a.y()+b.y())/2;p.cubicTo(QPointF(a.x(),mid),QPointF(b.x(),mid),b);auto*line=flowScene_->addPath(p,QPen(QColor("#71849b"),2));flowArrows_<<line;QPolygonF arrow;arrow<<b<<b+QPointF(-5,-10)<<b+QPointF(5,-10);flowArrows_<<flowScene_->addPolygon(arrow,QPen(Qt::NoPen),QBrush(QColor("#71849b")));if(e.port!="Always"){auto*t=flowScene_->addSimpleText(e.port);t->setPos(p.pointAtPercent(.5));flowArrows_<<t;}}}
+    int selectedFlowConnection() const {
+        for(auto* item:flowScene_->selectedItems())
+            if(auto* connection=dynamic_cast<FlowConnectionItem*>(item))return connection->row;
+        return -1;
+    }
+
+    void applyFlowEdit(FlowEdit& change,bool restore){
+        const int previousSelection=flowSelected_;
+        if(restore){
+            if(change.nodeIndex>=0){
+                const int window=change.node.window;
+                if(window>=0){
+                    windows_.insert(window,change.inspection);
+                    for(auto& node:flow_.nodes)
+                        if(node.window>=window)++node.window;
+                }
+                flow_.nodes.insert(change.nodeIndex,change.node);
+                flowSelected_=change.node.id;
+            }
+            for(const auto& entry:change.edges)
+                flow_.edges.insert(entry.index,entry.edge);
+        }else{
+            for(int i=change.edges.size()-1;i>=0;--i)
+                flow_.edges.removeAt(change.edges[i].index);
+            if(change.nodeIndex>=0){
+                // Capture the current settings in case the restored block was edited.
+                change.node=flow_.nodes[change.nodeIndex];
+                flow_.nodes.removeAt(change.nodeIndex);
+                const int window=change.node.window;
+                if(window>=0){
+                    change.inspection=windows_[window];
+                    windows_.removeAt(window);
+                    if(active_>window)--active_;
+                    active_=qBound(0,active_,windows_.size()-1);
+                    for(auto& node:flow_.nodes)
+                        if(node.window>window)--node.window;
+                }
+                if(previousSelection==change.node.id)flowSelected_=0;
+            }
+        }
+        flowStates_.clear();flowValues_.clear();flowGeometry_.clear();flowOverlays_.clear();
+        refreshWindows();
+        if(restore&&change.nodeIndex<0)
+            flowLinks_->setCurrentRow(change.edges.front().index);
+    }
+
+    void recordFlowEdit(FlowEdit* change,const QString& text,bool addition=false){
+        change->setText(text);
+        change->addition=addition;
+        change->alreadyApplied=addition;
+        change->apply=[this](FlowEdit& edit,bool restore){applyFlowEdit(edit,restore);};
+        flowHistory_.push(change);
+    }
+
+    bool addFlowConnection(int from,int to,const QString& port){
+        if(!flow_.connectNodes(from,to,port))return false;
+        auto* change=new FlowEdit;
+        change->edges.append(FlowEdit::IndexedEdge{flow_.edges.size()-1,flow_.edges.last()});
+        recordFlowEdit(change,"Add connection",true);
+        refreshWindows();
+        flowLinks_->setCurrentRow(flow_.edges.size()-1);
+        return true;
+    }
+
+    void removeFlowConnection(int row){
+        if(row<0||row>=flow_.edges.size())return;
+        auto* change=new FlowEdit;
+        change->edges.append(FlowEdit::IndexedEdge{row,flow_.edges[row]});
+        recordFlowEdit(change,"Delete connection");
+    }
+
+    void removeFlowBlock(int id){
+        for(int index=0;index<flow_.nodes.size();++index){
+            const auto& block=flow_.nodes[index];
+            if(block.id!=id)continue;
+            if(block.type=="Start"||block.type=="Result")return;
+            if(block.window>=0&&(block.window>=windows_.size()||windows_.size()<=1))return;
+            auto* change=new FlowEdit;
+            change->nodeIndex=index;
+            for(int row=0;row<flow_.edges.size();++row){
+                const auto& edge=flow_.edges[row];
+                if(edge.from==id||edge.to==id)
+                    change->edges.append(FlowEdit::IndexedEdge{row,edge});
+            }
+            recordFlowEdit(change,"Delete block");
+            return;
+        }
+    }
+
+    void deleteFlowCanvasSelection(){
+        const auto selection=flowScene_->selectedItems();
+        if(selection.size()!=1)return;
+        auto* item=selection.front();
+        if(auto* connection=dynamic_cast<FlowConnectionItem*>(item)){
+            removeFlowConnection(connection->row);
+        }else if(auto* block=dynamic_cast<FlowItem*>(item)){
+            removeFlowBlock(block->id);
+        }
+    }
+
+    void drawFlowEdges(){
+        const int selected=flowLinks_->currentRow();
+        const QSignalBlocker guard(flowScene_);
+        for(auto* item:flowArrows_)delete item;
+        flowArrows_.clear();
+        for(int row=0;row<flow_.edges.size();++row){
+            const auto& e=flow_.edges[row];
+            if(!flowItems_.contains(e.from)||!flowItems_.contains(e.to))continue;
+            const auto a=flowItems_[e.from]->pos()+QPointF(e.port=="OK"?45:e.port=="NG"?135:90,62);
+            const auto b=flowItems_[e.to]->pos()+QPointF(90,0);
+            const double mid=(a.y()+b.y())/2;
+            QPainterPath path(a);
+            path.cubicTo(QPointF(a.x(),mid),QPointF(b.x(),mid),b);
+            QPolygonF arrow;
+            arrow<<b<<b+QPointF(-5,-10)<<b+QPointF(5,-10);
+            auto* item=new FlowConnectionItem(row,path,arrow);
+            flowScene_->addItem(item);
+            flowArrows_<<item;
+            item->setSelected(row==selected);
+            if(e.port!="Always"){
+                auto* label=new QGraphicsSimpleTextItem(e.port,item);
+                label->setPos(path.pointAtPercent(.5));
+                label->setAcceptedMouseButtons(Qt::NoButton);
+            }
+        }
+    }
     void selectFlow(int id){flowSelected_=id;auto*n=flow_.node(id);if(!n)return;bool inspect=n->type=="Inspection"&&n->window>=0&&n->window<windows_.size();if(inspect){active_=n->window;}QSignalBlocker a(windowName_),b(windowDesc_),c(windowEnabled_);windowName_->setText(flowName(*n));windowDesc_->setPlainText(inspect?windows_[active_].description:QString());windowDesc_->setEnabled(inspect);windowEnabled_->setEnabled(inspect);windowEnabled_->setChecked(inspect?windows_[active_].enabled:true);flowInfo_->setText(n->type+" | "+n->logic+(inspect?QString(" | %1 detections").arg(windows_[active_].detections.size()):QString()));}
     void editFlowSettings(){auto*n=flow_.node(flowSelected_);if(!n)return;if(n->type=="Inspection"){active_=n->window;activeROI_=0;navigate(1);return;}QDialog d(this);d.setWindowTitle("Block configuration");QFormLayout form(&d);QComboBox logic;logic.addItems({"AND","OR","NOT","XOR","N of M"});logic.setCurrentText(n->logic);QSpinBox threshold;threshold.setRange(1,10000);threshold.setValue(n->threshold);QComboBox f1,f2;for(auto*c:{&f1,&f2}){c->addItem("Incoming block status",0);for(const auto&w:windows_)for(const auto&f:w.detections)if(!isCalibration(f))c->addItem(w.name+" / "+f.name+QString(" #%1").arg(f.instanceId),f.instanceId);}f1.setCurrentIndex(qMax(0,f1.findData(n->feature)));f2.setCurrentIndex(qMax(0,f2.findData(n->featureB)));for(auto*c:{&f1,&f2})for(const auto&other:flow_.nodes)if(other.id!=n->id&&(other.type=="Calculation"||other.type=="Data Transfer"||other.type=="Relationship"||other.type=="Comparison"))c->addItem(other.name+" / output",-other.id);f1.setCurrentIndex(qMax(0,f1.findData(n->feature)));f2.setCurrentIndex(qMax(0,f2.findData(n->featureB)));QComboBox op;op.addItems({"Add","Subtract","Multiply","Divide","Minimum","Maximum","Absolute difference"});op.setCurrentText(n->operation);QDoubleSpinBox constant;constant.setRange(-1e12,1e12);constant.setDecimals(6);constant.setValue(n->constant);QComboBox relation;for(const auto&e:vision_rel::catalog())relation.addItem(QString::fromStdString(e.label),QString::fromStdString(e.id));relation.setCurrentIndex(qMax(0,relation.findData(n->relation)));QDoubleSpinBox low,high;for(auto*c:{&low,&high}){c->setRange(-1e12,1e12);c->setDecimals(5);}low.setValue(n->low);high.setValue(n->high);QLabel incoming;incoming.setWordWrap(true);QStringList names;for(const auto&e:flow_.edges)if(e.to==n->id){auto*parent=flow_.node(e.from);if(parent)names<<flowName(*parent)+" ["+e.port+"]";}incoming.setText(names.isEmpty()?"No incoming blocks":names.join("\n"));if(n->type=="Logic"||n->type=="Result"){form.addRow("Input blocks",&incoming);form.addRow("Logic",&logic);form.addRow("Required passes",&threshold);}if(n->type=="Calculation"||n->type=="Data Transfer"||n->type=="Comparison"){form.addRow("Input A",&f1);if(n->type=="Calculation"){form.addRow("Input B (0 = constant)",&f2);form.addRow("Operation",&op);form.addRow("Constant B",&constant);}if(n->type=="Comparison"){form.addRow("Minimum",&low);form.addRow("Maximum",&high);}}if(n->type=="Switch"||n->type=="Relationship"){form.addRow("Feature A",&f1);if(n->type=="Relationship"){form.addRow("Feature B",&f2);form.addRow("Relationship",&relation);}form.addRow("Minimum",&low);form.addRow("Maximum",&high);}QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);form.addRow(&buttons);connect(&buttons,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(&buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);if(d.exec()==QDialog::Accepted){n->operation=op.currentText();n->constant=constant.value();n->logic=logic.currentText();n->threshold=threshold.value();n->feature=f1.currentData().toInt();n->featureB=f2.currentData().toInt();n->relation=relation.currentData().toString();n->low=low.value();n->high=high.value();refreshWindows();}}
-    void addFlowBlock(const QString&type,QPointF pos=QPointF(-1,-1)){int w=-1;if(type=="Inspection"){w=windows_.size();windows_.push_back({QString("Block %1").arg(w+1),"",true,{},{}});windows_.last().imageSourceId=imageSources_.size();imageSources_.push_back({QString("Block %1 image").arg(w+1),QString(),0,cv::Mat()});}flowSelected_=flow_.add(type,type+QString(" %1").arg(flow_.next-1),w);if(pos!=QPointF(-1,-1))flow_.node(flowSelected_)->pos=pos;refreshWindows();}
+    void addFlowBlock(const QString& type,QPointF pos=QPointF(-1,-1)){
+        int window=-1;
+        if(type=="Inspection"){
+            window=windows_.size();
+            windows_.push_back({QString("Block %1").arg(window+1),"",true,{},{}});
+            windows_.last().imageSourceId=imageSources_.size();
+            imageSources_.push_back({QString("Block %1 image").arg(window+1),QString(),0,cv::Mat()});
+        }
+        flowSelected_=flow_.add(type,type+QString(" %1").arg(flow_.next-1),window);
+        if(pos!=QPointF(-1,-1))flow_.nodes.last().pos=pos;
+        auto* change=new FlowEdit;
+        change->nodeIndex=flow_.nodes.size()-1;
+        recordFlowEdit(change,"Add block",true);
+        refreshWindows();
+    }
     // Operator help is independent of the graph: opening it never adds a node.
     // Context-sensitive operator help; no recipe or execution state is changed.
     void showPageHelp(int index){
@@ -602,15 +969,15 @@ private:
             break;
         case 2:
             title=QString::fromUtf8("Flowchart Design");
-            html=QString::fromUtf8(R"PAGEHELP(<h1>Flowchart Design</h1><h3>Purpose</h3><div>Create the inspection sequence and decide how individual checks contribute to the final OK/NG result. You do not need to import an image on this page.</div><h3>Steps</h3><div><ol><li>Enter a Project Name, or use Load Project to reopen a saved JSON recipe.</li><li>Start with Block 1. Select it and rename it in Block properties, e.g. Top view diameter.</li><li>Double-click the Inspection block or press Configure selected block. Import its image and complete its configuration, then return here.</li><li>Add further Inspection blocks for other views or checks. The small i buttons beside toolbox entries explain each block.</li><li>Connect blocks by dragging the bottom output port to the destination, or select source, port and destination below the canvas and click Connect. Use Always for ordinary connections.</li><li>Double-click Final Result and choose AND if all required checks must pass.</li><li>Click Validate flowchart, then Run / Review Flowchart.</li></ol></div><h3>Example</h3><div>Start → Top view inspection and Side view inspection → Final Result (AND). Each inspection uses its own image. For conditional checks use Switch with its OK and NG ports.</div><h3>Important</h3><div>Every required block must be connected. Avoid loops, unintended bypasses and disconnected blocks. A direct Always connection does not stop the next block when the previous block is NG. Reset connections (parallel) can discard custom control blocks and connections; save first. Dynamic ROI anchor is optional and requires compatible coordinates and a valid upstream circle.</div><h3>Before continuing</h3><div>Check all mandatory inspections have images, configured features and a path to Final Result. Validation alone does not prove defect detection is correct.</div>)PAGEHELP");
+            html=QString::fromUtf8(R"PAGEHELP(<h1>Flowchart Design</h1><h3>Purpose</h3><div>Create the inspection sequence and decide how individual checks contribute to the final OK/NG result. You do not need to import an image on this page.</div><h3>Steps</h3><div><ol><li>Enter a Project Name, or use Load Project to reopen a saved JSON recipe.</li><li>Start with Block 1. Select it and rename it in Block properties, e.g. Top view diameter.</li><li>Double-click the Inspection block or press Configure selected block. Import its image and complete its configuration, then return here.</li><li>Add further Inspection blocks for other views or checks. The small i buttons beside toolbox entries explain each block.</li><li>Connect blocks by dragging the bottom output port to the destination, or select source, port and destination below the canvas and click Connect. Use Always for ordinary connections.</li><li>Double-click Final Result and choose AND if all required checks must pass.</li><li>Click Validate flowchart, then Run / Review Flowchart.</li></ol></div><h3>Example</h3><div>Start → Top view inspection and Side view inspection → Final Result (AND). Each inspection uses its own image. For conditional checks use Switch with its OK and NG ports.</div><h3>Important</h3><div>Every required block must be connected. Avoid loops, unintended bypasses and disconnected blocks. A direct Always connection does not stop the next block when the previous block is NG. Reset connections (parallel) can discard custom control blocks and connections; save first.</div><h3>Before continuing</h3><div>Check all mandatory inspections have images, configured features and a path to Final Result. Validation alone does not prove defect detection is correct.</div>)PAGEHELP");
             break;
         case 1:
             title=QString::fromUtf8("Import Image");
-            html=QString::fromUtf8(R"PAGEHELP(<h1>Import Image</h1><h3>Purpose</h3><div>Choose the teaching image for the current Inspection block only. Other blocks keep their own images and settings.</div><h3>Steps</h3><div><ol><li>Check the Editing block name in the progress header.</li><li>Click Browse Image and select a clear representative image, preferably a known good part.</li><li>Alternatively use Browse Folder and step through samples with Previous / Next image.</li><li>Select Full Image unless you deliberately want only Left Half or Right Half.</li><li>Check the preview and image dimensions, then click Next to open ROI Selection.</li></ol></div><h3>Example</h3><div>For a bolt, import its top-view image in the head inspection block and its side-view image in the thread inspection block.</div><h3>Important</h3><div>Changing crop or resolution changes working coordinates; recheck existing ROIs, fixtures and taught features. Keep the source files available when reopening a recipe. For multi-view folder runs use identical filenames for images of the same physical part, in separate view folders.</div><h3>Before continuing</h3><div>Confirm the correct block, image, view and crop. Use a sharp image with stable lighting.</div>)PAGEHELP");
+            html=QString::fromUtf8(R"PAGEHELP(<h1>Import Image</h1><h3>Purpose</h3><div>Choose the teaching image for the current Inspection block only. Other blocks keep their own images and settings.</div><h3>Steps</h3><div><ol><li>Check the Editing block name in the progress header.</li><li>Click Browse Image and select a clear representative image, preferably a known good part.</li><li>After opening an image, use Previous or Next to step through other images in the same folder.</li><li>Select Full Image unless you deliberately want only Left Half or Right Half.</li><li>Check the preview and image dimensions, then click Next to open ROI Selection.</li></ol></div><h3>Example</h3><div>For a bolt, import its top-view image in the head inspection block and its side-view image in the thread inspection block.</div><h3>Important</h3><div>Changing crop or resolution changes working coordinates; recheck existing ROIs, fixtures and taught features. Keep the source files available when reopening a recipe. For multi-view folder runs use identical filenames for images of the same physical part, in separate view folders.</div><h3>Before continuing</h3><div>Confirm the correct block, image, view and crop. Use a sharp image with stable lighting.</div>)PAGEHELP");
             break;
         case 3:
             title=QString::fromUtf8("ROI Selection");
-            html=QString::fromUtf8(R"PAGEHELP(<h1>ROI Selection</h1><h3>Purpose</h3><div>ROI means Region of Interest: the area the inspection tool is allowed to search. A well-placed ROI reduces false detections and processing time.</div><h3>Steps</h3><div><ol><li>Click a ROI tool: Rectangle for general areas, Rotated Rectangle for slanted features, Circle for round regions, or Ring for annular regions.</li><li>Drag the ROI onto the feature. Drag square handles to resize; use the red rotation handle on a rotated rectangle or the inner-radius handle on a ring.</li><li>Select an ROI from the image or Selected ROIs list. For a ring, adjust Ring inner radius if needed.</li><li>Add more ROIs for other features. Delete only the selected unwanted ROI.</li><li>Optionally add Fixture ROI around the whole part and press Teach Fixture. In Detection enable ROI Alignment only for features that should follow that fixture.</li><li>Click Next to proceed to Preprocessing.</li></ol></div><h3>Example</h3><div>For outer and inner burr or cut detection on a washer, use a rectangle ROI enclosing the entire part, including sufficient background and space for protrusions. Select Fitted annulus later in Scratch Detection.</div><h3>Important</h3><div>Do not tightly crop a defect or boundary. A ring ROI can exclude material that you intend to inspect. Retest fixtures on shifted parts. Do not delete an ROI that is still used by a detection without reassigning that detection.</div><h3>Before continuing</h3><div>Verify that at least one ROI covers the complete required inspection area.</div>)PAGEHELP");
+            html=QString::fromUtf8(R"PAGEHELP(<h1>ROI Selection</h1><h3>Purpose</h3><div>ROI means Region of Interest: the area the inspection tool is allowed to search. A well-placed ROI reduces false detections and processing time.</div><h3>Steps</h3><div><ol><li>Click a ROI tool: Rectangle for general areas, Rotated Rectangle for slanted features, Circle for round regions, or Ring for annular regions.</li><li>Drag the ROI onto the feature. Drag square handles to resize; use the red rotation handle on a rotated rectangle or the inner-radius handle on a ring.</li><li>Select an ROI from the image or Selected ROIs list. For a ring, adjust Ring inner radius if needed.</li><li>Add more ROIs for other features. Delete only the selected unwanted ROI.</li><li>Optionally add Fixture ROI around the whole part and press Teach Fixture. In Detection enable ROI Alignment only for features that should follow that fixture.</li><li><b>Part moves or turns between images?</b> Use the <b>Fixture (part alignment)</b> box on the right. For more about the fixture, click the <b>&#9432; Setup guide</b> button next to <i>Fixture (part alignment)</i>: it walks through every step with pictures.</li><li>Click Next to proceed to Preprocessing.</li></ol></div><h3>Example</h3><div>For outer and inner burr or cut detection on a washer, use a rectangle ROI enclosing the entire part, including sufficient background and space for protrusions. Select Fitted annulus later in Scratch Detection.</div><h3>Important</h3><div>Do not tightly crop a defect or boundary. A ring ROI can exclude material that you intend to inspect. Retest fixtures on shifted parts. Do not delete an ROI that is still used by a detection without reassigning that detection.</div><h3>Before continuing</h3><div>Verify that at least one ROI covers the complete required inspection area.</div><h3>Fixture</h3><div>For more about the fixture, click the <b>&#9432; Setup guide</b> button next to <i>Fixture (part alignment)</i> on this page.</div>)PAGEHELP");
             break;
         case 4:
             title=QString::fromUtf8("Preprocessing");
@@ -631,7 +998,7 @@ private:
         struct Shot{const char* file;const char* caption;};
         QVector<Shot> shots;QString shotsBefore="<h3>Example";
         switch(index){
-        case 1:shots={{"import_browse.png","Before an image is chosen: <b>Browse Image</b> for one file, <b>Browse Folder</b> to step through a folder with Previous / Next."},
+        case 1:shots={{"import_browse.png","Before an image is chosen: <b>Browse Image</b> to choose an image; Previous / Next step through the other images in its folder."},
                       {"import_crop.png","An image loaded from a folder (29 / 30). <b>Image crop before inspection</b> = Left Half keeps only the left camera view for this block."}};break;
         case 3:shots={{"roi_tools.png","ROI tools on the left, the image in the middle, the selected ROIs and the fixture settings on the right."},
                       {"roi_fixture.png","A taught fixture: the magenta FIXTURE box round the marking, the dashed orange search area, and on the right "
@@ -658,16 +1025,49 @@ private:
             // Scaled smoothly here: QTextBrowser's own scaling of a 1850 px
             // screenshot is blocky.
             const int width=std::max(S(320),size.width()-S(90));
-            QString block="<h3>What it looks like</h3>";
-            for(const Shot& s:shots){
+            QString block="<h3>What it looks like</h3><p class=\"cap\">Click a picture to enlarge it.</p>";int shotIndex=-1;
+            for(const Shot& s:shots){++shotIndex;
                 const QString url=browser->addShot(s.file,width);
                 if(url.isEmpty())continue;
-                block+="<p><img src=\""+url+"\"><br><span class=\"cap\">"+QString::fromUtf8(s.caption)+"</span></p>";
+                block+="<p><a href=\"help-image:"+QString::number(shotIndex)+"\"><img src=\""+url+"\"></a><br><span class=\"cap\">"+QString::fromUtf8(s.caption)+"</span></p>";
             }
             const int at=html.indexOf(shotsBefore);
             if(at>=0)html.insert(at,block);else html+=block;
         }
         browser->setHtml(html);layout->addWidget(browser,1);
+        connect(browser,&QTextBrowser::anchorClicked,&dialog,[&dialog,&shots,title](const QUrl& link){
+            if(link.scheme()!="help-image")return;
+            bool ok=false;
+            const int index=link.path().toInt(&ok);
+            if(!ok||index<0||index>=shots.size())return;
+            const QPixmap full(":/page_help/"+QString::fromUtf8(shots[index].file));
+            if(full.isNull())return;
+
+            QDialog viewer(&dialog);
+            viewer.setWindowTitle(title+" - picture");
+            auto* viewerLayout=new QVBoxLayout(&viewer);
+            class ScreenshotView final : public QWidget {
+            public:
+                ScreenshotView(const QPixmap& image,QWidget* parent)
+                    : QWidget(parent),image_(image) {}
+
+            protected:
+                void paintEvent(QPaintEvent*) override {
+                    const QSize imageSize=image_.size().scaled(size(),Qt::KeepAspectRatio);
+                    QRect target(QPoint(0,0),imageSize);
+                    target.moveCenter(rect().center());
+                    QPainter painter(this);
+                    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                    painter.drawPixmap(target,image_);
+                }
+
+            private:
+                QPixmap image_;
+            };
+            viewerLayout->addWidget(new ScreenshotView(full,&viewer),1);
+            viewer.showMaximized();
+            viewer.exec();
+        });
         auto* buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
         connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
         layout->addWidget(buttons);
@@ -694,12 +1094,12 @@ private:
 <h3>Strict checking (taught characters)</h3>
 <div>For stamped or laser-marked parts where a single damaged character must fail the part.</div>
 <ol>
-<li>Tick <b>Train model</b>. The Teach tab appears and walks through 5 steps:
+<li>Tick <b>Train model</b>. The Teach tab appears and walks through 4 steps:
 <b>Cut</b> (type what the part says, cut it into characters) &rarr; <b>Check</b> (correct any wrong character, confirm look-alikes)
-&rarr; <b>Store</b> &rarr; <b>Library</b> &rarr; <b>Calibrate</b>.</li>
-<li>Repeat Cut &rarr; Check &rarr; Store for several <b>placements</b>: take the part out, put it back, teach again. Calibrate needs the minimum set in Settings &rarr; Judge (30 by default).</li>
+&rarr; <b>Store</b> &rarr; <b>Library</b>.</li>
+<li>Repeat Cut &rarr; Check &rarr; Store for several <b>placements</b>: take the part out, put it back, teach again. The pass/fail limits are set by themselves after each Store, once the minimum number of placements in Settings &rarr; Judge (30 by default) is reached.</li>
 <li>Set <b>How to read</b> to <i>Character by character</i> or <i>Hybrid</i> (both readers; any disagreement fails), and <b>Judge</b> to <i>Verify string</i>.</li>
-<li>Press <b>Calibrate</b>. Until then the tool reports EVALUATION, not PASS.</li>
+<li>Until the limits are set the tool reports EVALUATION, not PASS.</li>
 </ol>
 
 <h3>Reading the panel</h3>
@@ -980,11 +1380,94 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         };
         addToolGroup("Basic blocks",QStringList{"Inspection","Switch","Logic"});
         addToolGroup("Measurement blocks",QStringList{"Calculation","Comparison"});
-        addToolGroup("Advanced blocks",QStringList{"Relationship"});l->addWidget(new QLabel("Click or drag a block to the canvas.\nDrag its bottom port to another block.\nCtrl + wheel to zoom."));auto*runAll=btn("Run / Review Flowchart",true);l->addWidget(runAll);connect(runAll,&QPushButton::clicked,this,[this]{navigate(6);runFiles_.clear();runOneImage(false);});auto*remove=btn("Delete selected block");l->addWidget(remove);connect(remove,&QPushButton::clicked,this,[this]{auto*n=flow_.node(flowSelected_);if(!n||n->type=="Start"||n->type=="Result")return;int w=n->window;if(w>=0&&windows_.size()<=1)return;if(w>=0){windows_.removeAt(w);active_=qBound(0,active_,windows_.size()-1);for(auto&x:flow_.nodes)if(x.window>w)--x.window;}for(int i=flow_.edges.size()-1;i>=0;--i)if(flow_.edges[i].from==flowSelected_||flow_.edges[i].to==flowSelected_)flow_.edges.removeAt(i);for(int i=0;i<flow_.nodes.size();++i)if(flow_.nodes[i].id==flowSelected_){flow_.nodes.removeAt(i);break;}flowSelected_=0;refreshWindows();});auto*reset=btn("Reset connections (parallel)");l->addWidget(reset);connect(reset,&QPushButton::clicked,this,[this]{if(QMessageBox::question(this,"Reset","Reset flowchart? Inspection configurations are preserved.")==QMessageBox::Yes){flow_.reset(windows_.size());flowSelected_=0;refreshWindows();}});l->addStretch();auto*m=new QVBoxLayout;row->addWidget(panel(m),1);flowScene_=new QGraphicsScene(this);flowView_=new FlowCanvas(flowScene_);flowView_->isSwitch=[this](int id){auto*n=flow_.node(id);return n&&n->type=="Switch";};flowView_->added=[this](QString t,QPointF p){addFlowBlock(t,p);};flowView_->linked=[this](int a,int b,QString port){if(!flow_.connectNodes(a,b,port)){QMessageBox::warning(this,"Connection","Invalid, duplicate or cyclic connection");return;}refreshWindows();};flowView_->setRenderHint(QPainter::Antialiasing);flowView_->setDragMode(QGraphicsView::RubberBandDrag);m->addWidget(flowView_,1);auto*links=new QHBoxLayout;m->addLayout(links);flowFrom_=new QComboBox;flowTo_=new QComboBox;flowPort_=new QComboBox;flowPort_->addItems({"Always","OK","NG"});links->addWidget(flowFrom_,1);links->addWidget(flowPort_);links->addWidget(flowTo_,1);auto*link=btn("Connect",true);links->addWidget(link);connect(link,&QPushButton::clicked,this,[this]{int a=flowFrom_->currentData().toInt(),b=flowTo_->currentData().toInt();auto*n=flow_.node(a);if(!n||(n->type!="Switch"&&flowPort_->currentText()!="Always")||!flow_.connectNodes(a,b,flowPort_->currentText())){QMessageBox::warning(this,"Connection","Invalid, duplicate or cyclic connection. OK/NG ports require a Switch.");return;}refreshWindows();});flowLinks_=new QListWidget;flowLinks_->setMaximumHeight(S(100));m->addWidget(flowLinks_);auto*unlink=btn("Remove selected connection");m->addWidget(unlink);connect(unlink,&QPushButton::clicked,this,[this]{int i=flowLinks_->currentRow();if(i>=0&&i<flow_.edges.size()){flow_.edges.removeAt(i);refreshWindows();}});auto*r=new QVBoxLayout;auto*rp=panel(r);rp->setMinimumWidth(S(270));row->addWidget(rp);r->addWidget(new QLabel("Block properties"));windowName_=new QLineEdit;r->addWidget(windowName_);windowDesc_=new QTextEdit;windowDesc_->setMaximumHeight(S(90));r->addWidget(windowDesc_);windowEnabled_=new QCheckBox("Enabled");r->addWidget(windowEnabled_);
-        flowInfo_=new QLabel;flowInfo_->setWordWrap(true);r->addWidget(flowInfo_);auto*edit=btn("Configure selected block",true);r->addWidget(edit);connect(edit,&QPushButton::clicked,this,[this]{editFlowSettings();});auto*anchor=btn("Configure dynamic ROI anchor");r->addWidget(anchor);connect(anchor,&QPushButton::clicked,this,[this]{auto*n=flow_.node(flowSelected_);if(!n||n->type!="Inspection")return;QDialog d(this);d.setWindowTitle("Translate ROIs using upstream circle centre");QFormLayout form(&d);QCheckBox enabled("Enable anchor");enabled.setChecked(n->anchor);QComboBox feature;feature.addItem("Select circle",0);for(int i=0;i<windows_.size();++i)if(i!=n->window&&sameImageFrame(windows_[i].imageSourceId,windows_[n->window].imageSourceId))for(const auto&f:windows_[i].detections)if(f.name=="Circle Existence")feature.addItem(windows_[i].name+QString(" / Circle #%1").arg(f.instanceId),f.instanceId);feature.setCurrentIndex(qMax(0,feature.findData(n->feature)));QDoubleSpinBox x,y;for(auto*c:{&x,&y}){c->setRange(-1e7,1e7);c->setDecimals(3);}x.setValue(n->anchor?n->low:0);y.setValue(n->anchor?n->high:0);form.addRow(&enabled);form.addRow("Upstream circle",&feature);form.addRow("Taught centre X (frame px)",&x);form.addRow("Taught centre Y (frame px)",&y);QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);form.addRow(&buttons);connect(&buttons,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(&buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);if(d.exec()==QDialog::Accepted){n->anchor=enabled.isChecked();n->feature=feature.currentData().toInt();n->low=x.value();n->high=y.value();}});auto*test=btn("Test selected inspection");r->addWidget(test);connect(test,&QPushButton::clicked,this,[this]{auto*n=flow_.node(flowSelected_);if(n&&n->type=="Inspection"){active_=n->window;navigate(6);runWindow_->setCurrentIndex(active_+1);}});auto*validate=btn("Validate flowchart");r->addWidget(validate);connect(validate,&QPushButton::clicked,this,[this]{QString e=validateFlowConfiguration();QMessageBox::information(this,"Flowchart",e.isEmpty()?"Flowchart is valid":e);});r->addStretch();connect(flowScene_,&QGraphicsScene::selectionChanged,this,[this]{if(flowDrawing_)return;for(auto*i:flowScene_->selectedItems())if(auto*n=dynamic_cast<FlowItem*>(i)){selectFlow(n->id);return;}});connect(windowName_,&QLineEdit::editingFinished,this,[this]{auto*n=flow_.node(flowSelected_);if(!n)return;if(n->type=="Inspection")windows_[n->window].name=windowName_->text();else n->name=windowName_->text();refreshWindows();});connect(windowDesc_,&QTextEdit::textChanged,this,[this]{auto*n=flow_.node(flowSelected_);if(n&&n->type=="Inspection")windows_[n->window].description=windowDesc_->toPlainText();});connect(windowEnabled_,&QCheckBox::toggled,this,[this](bool b){auto*n=flow_.node(flowSelected_);if(n&&n->type=="Inspection")windows_[n->window].enabled=b;});}
+        addToolGroup("Advanced blocks",QStringList{"Relationship"});l->addWidget(new QLabel("Click or drag a block to the canvas.\nDrag its bottom port to another block.\nSelect a block or connection, then press Delete.\nCtrl + wheel to zoom."));auto*runAll=btn("Run / Review Flowchart",true);l->addWidget(runAll);connect(runAll,&QPushButton::clicked,this,[this]{navigate(6);runFiles_.clear();runOneImage(false);});auto*remove=btn("Delete selected block");l->addWidget(remove);connect(remove,&QPushButton::clicked,this,[this]{removeFlowBlock(flowSelected_);});auto*reset=btn("Reset connections (parallel)");l->addWidget(reset);connect(reset,&QPushButton::clicked,this,[this]{if(QMessageBox::question(this,"Reset","Reset flowchart? Inspection configurations are preserved.")==QMessageBox::Yes){flowHistory_.clear();flow_.reset(windows_.size());flowSelected_=0;refreshWindows();}});l->addStretch();auto*m=new QVBoxLayout;row->addWidget(panel(m),1);flowScene_=new QGraphicsScene(this);flowView_=new FlowCanvas(flowScene_);flowView_->isSwitch=[this](int id){auto*n=flow_.node(id);return n&&n->type=="Switch";};flowView_->added=[this](QString t,QPointF p){addFlowBlock(t,p);};flowView_->linked=[this](int a,int b,QString port){if(!addFlowConnection(a,b,port))QMessageBox::warning(this,"Connection","Invalid, duplicate or cyclic connection");};flowView_->setRenderHint(QPainter::Antialiasing);flowView_->setDragMode(QGraphicsView::RubberBandDrag);m->addWidget(flowView_,1);auto*links=new QHBoxLayout;m->addLayout(links);flowFrom_=new QComboBox;flowTo_=new QComboBox;flowPort_=new QComboBox;flowPort_->addItems({"Always","OK","NG"});links->addWidget(flowFrom_,1);links->addWidget(flowPort_);links->addWidget(flowTo_,1);auto*link=btn("Connect",true);links->addWidget(link);connect(link,&QPushButton::clicked,this,[this]{int a=flowFrom_->currentData().toInt(),b=flowTo_->currentData().toInt();auto*n=flow_.node(a);if(!n||(n->type!="Switch"&&flowPort_->currentText()!="Always")||!addFlowConnection(a,b,flowPort_->currentText()))QMessageBox::warning(this,"Connection","Invalid, duplicate or cyclic connection. OK/NG ports require a Switch.");});flowLinks_=new QListWidget;flowLinks_->setMaximumHeight(S(100));m->addWidget(flowLinks_);auto*unlink=btn("Remove selected connection");m->addWidget(unlink);connect(unlink,&QPushButton::clicked,this,[this]{removeFlowConnection(flowLinks_->currentRow());});
+        connect(flowLinks_,&QListWidget::currentRowChanged,this,[this](int row){
+            if(flowDrawing_)return;
+            const QSignalBlocker guard(flowScene_);
+            if(row>=0)flowScene_->clearSelection();
+            for(auto* item:flowArrows_){
+                auto* connection=static_cast<FlowConnectionItem*>(item);
+                item->setSelected(connection->row==row);
+            }
+        });
+        auto* historyControls=new QHBoxLayout;
+        m->addLayout(historyControls);
+        const auto addHistoryControl=[this,historyControls](QAction* action,const QList<QKeySequence>& keys){
+            auto* button=new QToolButton;
+            button->setDefaultAction(action);
+            button->setToolButtonStyle(Qt::ToolButtonTextOnly);
+            button->setToolTip(keys.front().toString(QKeySequence::NativeText));
+            historyControls->addWidget(button);
+            for(auto* target:{static_cast<QWidget*>(flowView_),static_cast<QWidget*>(flowLinks_)}){
+                for(const auto& key:keys){
+                    auto* shortcut=new QShortcut(key,target);
+                    shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+                    shortcut->setAutoRepeat(false);
+                    connect(shortcut,&QShortcut::activated,action,&QAction::trigger);
+                }
+            }
+        };
+        addHistoryControl(flowHistory_.createUndoAction(this,"Undo"),{QKeySequence(Qt::CTRL|Qt::Key_Z)});
+        addHistoryControl(flowHistory_.createRedoAction(this,"Redo"),
+                          {QKeySequence(Qt::CTRL|Qt::Key_Y),QKeySequence(Qt::CTRL|Qt::SHIFT|Qt::Key_Z)});
+        historyControls->addStretch();
+        auto* deleteOnCanvas=new QShortcut(QKeySequence(Qt::Key_Delete),flowView_);
+        deleteOnCanvas->setContext(Qt::WidgetWithChildrenShortcut);
+        deleteOnCanvas->setAutoRepeat(false);
+        connect(deleteOnCanvas,&QShortcut::activated,this,[this]{deleteFlowCanvasSelection();});
+        auto* deleteInList=new QShortcut(QKeySequence(Qt::Key_Delete),flowLinks_);
+        deleteInList->setContext(Qt::WidgetWithChildrenShortcut);
+        deleteInList->setAutoRepeat(false);
+        connect(deleteInList,&QShortcut::activated,this,[this]{removeFlowConnection(flowLinks_->currentRow());});auto*r=new QVBoxLayout;auto*rp=panel(r);rp->setMinimumWidth(S(270));row->addWidget(rp);r->addWidget(new QLabel("Block properties"));windowName_=new QLineEdit;r->addWidget(windowName_);windowDesc_=new QTextEdit;windowDesc_->setMaximumHeight(S(90));r->addWidget(windowDesc_);windowEnabled_=new QCheckBox("Enabled");r->addWidget(windowEnabled_);
+        flowInfo_=new QLabel;flowInfo_->setWordWrap(true);r->addWidget(flowInfo_);auto*edit=btn("Configure selected block",true);r->addWidget(edit);connect(edit,&QPushButton::clicked,this,[this]{editFlowSettings();});auto*test=btn("Test selected inspection");r->addWidget(test);connect(test,&QPushButton::clicked,this,[this]{auto*n=flow_.node(flowSelected_);if(n&&n->type=="Inspection"){active_=n->window;navigate(6);runWindow_->setCurrentIndex(active_+1);}});auto*validate=btn("Validate flowchart");r->addWidget(validate);connect(validate,&QPushButton::clicked,this,[this]{QString e=validateFlowConfiguration();QMessageBox::information(this,"Flowchart",e.isEmpty()?"Flowchart is valid":e);});r->addStretch();connect(flowScene_,&QGraphicsScene::selectionChanged,this,[this]{
+            if(flowDrawing_)return;
+            const int row=selectedFlowConnection();
+            {
+                const QSignalBlocker guard(flowLinks_);
+                flowLinks_->setCurrentRow(row);
+            }
+            if(row>=0)return;
+            for(auto* item:flowScene_->selectedItems())
+                if(auto* block=dynamic_cast<FlowItem*>(item)){selectFlow(block->id);return;}
+        });connect(windowName_,&QLineEdit::editingFinished,this,[this]{auto*n=flow_.node(flowSelected_);if(!n)return;if(n->type=="Inspection")windows_[n->window].name=windowName_->text();else n->name=windowName_->text();refreshWindows();});connect(windowDesc_,&QTextEdit::textChanged,this,[this]{auto*n=flow_.node(flowSelected_);if(n&&n->type=="Inspection")windows_[n->window].description=windowDesc_->toPlainText();});connect(windowEnabled_,&QCheckBox::toggled,this,[this](bool b){auto*n=flow_.node(flowSelected_);if(n&&n->type=="Inspection")windows_[n->window].enabled=b;});}
     void refreshWindows(){flowDrawing_=true;flowScene_->clear();flowItems_.clear();flowArrows_.clear();flowFrom_->clear();flowTo_->clear();flowLinks_->clear();for(auto&n:flow_.nodes){auto*i=new FlowItem(n.id);flowScene_->addItem(i);i->setPos(n.pos);i->setPen(QPen(QColor("#6484a4"),2));int state=flowStates_.value(n.id,-1);i->setBrush(QColor(state==1?"#d9f5e5":state==0?"#ffe0df":state==2?"#e5e7eb":state==3?"#ffc9ca":n.type=="Inspection"?"#e5f0ff":"#fff0d6"));auto*t=new QGraphicsTextItem(i);t->setTextWidth(174);t->setPlainText(flowName(n)+"\n"+n.type+(n.type=="Inspection"&&n.window>=0&&n.window<windows_.size()?(blockImagePath(n.window).isEmpty()?QString(" / No image"):QString(" / Image ready")):QString())+(n.type=="Logic"||n.type=="Result"?" / "+n.logic:QString())+(state==1?" | OK":state==0?" | NG":state==2?" | SKIPPED":state==3?" | ERROR":""));t->setDefaultTextColor(QColor("#142b46"));if(n.type!="Start"){auto*p=new QGraphicsEllipseItem(84,-5,12,10,i);p->setBrush(QColor("#6484a4"));}if(n.type!="Result"){for(int x:(n.type=="Switch"?QVector<int>{45,135}:QVector<int>{90})){auto*p=new QGraphicsEllipseItem(x-6,55,12,12,i);p->setBrush(QColor(x==45?"#29966d":x==135?"#dc3545":"#2675c9"));}}i->opened=[this,id=n.id]{QTimer::singleShot(0,this,[this,id]{selectFlow(id);editFlowSettings();});};flowItems_[n.id]=i;i->moved=[this,id=n.id](QPointF p){if(auto*x=flow_.node(id))x->pos=p;drawFlowEdges();};if(n.type!="Result")flowFrom_->addItem(flowName(n),n.id);if(n.type!="Start")flowTo_->addItem(flowName(n),n.id);}for(const auto&e:flow_.edges){auto*a=flow_.node(e.from),*b=flow_.node(e.to);if(a&&b)flowLinks_->addItem(flowName(*a)+" → "+flowName(*b)+" ["+e.port+"]");else flowLinks_->addItem("Invalid connection");}drawFlowEdges();flowScene_->setSceneRect(flowScene_->itemsBoundingRect().adjusted(-30,-30,30,30));if(!flow_.node(flowSelected_))for(const auto&n:flow_.nodes)if(n.type=="Inspection"&&n.window==active_){flowSelected_=n.id;break;}if(flowItems_.contains(flowSelected_))flowItems_[flowSelected_]->setSelected(true);flowDrawing_=false;selectFlow(flowSelected_);}
 
-    void makeROI(){QVBoxLayout*v;pageWidget(v);auto*title=new QLabel("ROI Selection — Drag and Resize on Image");title->setObjectName("PageTitle");v->addWidget(title);auto*row=new QHBoxLayout;v->addLayout(row,1);auto*l=new QVBoxLayout;auto*left=panel(l);left->setMinimumWidth(S(245));row->addWidget(left);l->addWidget(new QLabel("Active Inspection Window"));roiWindowCombo_=new QComboBox;roiWindowCombo_->setEnabled(false);l->addWidget(roiWindowCombo_);l->addWidget(new QLabel("ROI Tools"));const QStringList names={"Rectangle ROI","Rotated Rectangle ROI","Circle ROI","Ring ROI"};for(int type=0;type<4;++type){auto*b=btn("+  "+names[type]);l->addWidget(b);connect(b,&QPushButton::clicked,this,[this,type]{addROI(type);});}l->addSpacing(S(8));fixAdd_=btn("+  Fixture ROI (whole part)");fixAdd_->setToolTip("One per window. Draw it round the WHOLE part, then Teach Fixture. Features with ROI Alignment follow the part through it.");l->addWidget(fixAdd_);connect(fixAdd_,&QPushButton::clicked,this,[this]{addFixture();});l->addSpacing(S(12));l->addWidget(new QLabel("Multiple ROI Creation"));multiCount_=new QSpinBox;multiCount_->setRange(1,50);multiCount_->setValue(4);l->addWidget(multiCount_);auto*multi=btn("Create Multiple Rotatable ROIs",true);l->addWidget(multi);connect(multi,&QPushButton::clicked,this,[this]{for(int i=0;i<multiCount_->value();++i)addROI(1);});l->addSpacing(S(10));auto*del=btn("Delete Selected ROI",true);l->addWidget(del);connect(del,&QPushButton::clicked,this,[this]{auto&rr=windows_[active_].rois;if(activeROI_>=0&&activeROI_<rr.size()){rr.removeAt(activeROI_);activeROI_=0;refreshROIPage();}});l->addStretch();auto*mid=new QVBoxLayout;row->addWidget(panel(mid),1);roiImage_=new ImageView;mid->addWidget(roiImage_,1);connect(roiImage_->scene(),&QGraphicsScene::selectionChanged,this,[this]{if(!roiList_)return;for(int i=0;i<roiImage_->items.size();++i){if(roiImage_->items[i]->isSelected()){if(roiList_->currentRow()!=i)roiList_->setCurrentRow(i);return;}}});auto*z=new QHBoxLayout;mid->addLayout(z);z->addWidget(new QLabel("Select ROI on image/list; drag handles to resize; red knob rotates. Delete selected ROI. Scroll to zoom."));auto*fit=btn("Fit Image");z->addWidget(fit);connect(fit,&QPushButton::clicked,this,[this]{roiImage_->fitInView(roiImage_->sceneRect(),Qt::KeepAspectRatio);});auto*r=new QVBoxLayout;auto*right=panel(r);right->setMinimumWidth(S(230));row->addWidget(right);r->addWidget(new QLabel("Selected ROIs"));roiList_=new QListWidget;r->addWidget(roiList_,1);auto*deleteKey=new QShortcut(QKeySequence(Qt::Key_Delete),roiList_);connect(deleteKey,&QShortcut::activated,del,&QPushButton::click);r->addWidget(new QLabel("Ring inner radius (selected ring only)"));roiInner_=new QSpinBox;roiInner_->setRange(2,2000);r->addWidget(roiInner_);buildFixturePanel(r);r->addStretch();connect(roiWindowCombo_,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this](int i){if(i>=0&&i<windows_.size()){active_=i;activeROI_=0;refreshROIPage();}});connect(roiList_,&QListWidget::currentRowChanged,this,[this](int i){activeROI_=i;for(int k=0;k<roiImage_->items.size();++k)roiImage_->items[k]->setSelected(k==i);if(i>=0&&i<windows_[active_].rois.size()){QSignalBlocker block(roiInner_);roiInner_->setValue(int(windows_[active_].rois[i].inner));}});connect(roiInner_,QOverload<int>::of(&QSpinBox::valueChanged),this,[this](int v){auto&rr=windows_[active_].rois;if(activeROI_>=0&&activeROI_<rr.size()&&rr[activeROI_].type==3){rr[activeROI_].inner=v;roiImage_->items[activeROI_]->roi.inner=v;roiImage_->items[activeROI_]->update();}});}
+    void makeROI(){
+        auto* page=new QWidget;
+        auto* v=new QVBoxLayout(page);
+        v->setSpacing(S(12));
+        stack_->addWidget(page);
+        auto*title=new QLabel("ROI Selection — Drag and Resize on Image");title->setObjectName("PageTitle");v->addWidget(title);auto*row=new QHBoxLayout;v->addLayout(row,1);auto*l=new QVBoxLayout;auto*left=panel(l);left->setMinimumWidth(S(245));row->addWidget(left);l->addWidget(new QLabel("Active Inspection Window"));roiWindowCombo_=new QComboBox;roiWindowCombo_->setEnabled(false);l->addWidget(roiWindowCombo_);l->addWidget(new QLabel("ROI Tools"));const QStringList names={"Rectangle ROI","Rotated Rectangle ROI","Circle ROI","Ring ROI"};for(int type=0;type<4;++type){auto*b=btn("+  "+names[type]);l->addWidget(b);connect(b,&QPushButton::clicked,this,[this,type]{addROI(type);});}l->addSpacing(S(8));fixAdd_=btn("+  Fixture ROI (whole part)");fixAdd_->setToolTip("One per window. Draw it round the WHOLE part, then Teach Fixture. Features with ROI Alignment follow the part through it.");l->addWidget(fixAdd_);connect(fixAdd_,&QPushButton::clicked,this,[this]{addFixture();});l->addSpacing(S(12));l->addWidget(new QLabel("Multiple ROI Creation"));multiCount_=new QSpinBox;multiCount_->setRange(1,50);multiCount_->setValue(4);l->addWidget(multiCount_);auto*multi=btn("Create Multiple Rotatable ROIs",true);l->addWidget(multi);connect(multi,&QPushButton::clicked,this,[this]{for(int i=0;i<multiCount_->value();++i)addROI(1);});l->addSpacing(S(10));auto*del=btn("Delete Selected ROI",true);l->addWidget(del);connect(del,&QPushButton::clicked,this,[this]{auto&rr=windows_[active_].rois;if(activeROI_>=0&&activeROI_<rr.size()){rr.removeAt(activeROI_);activeROI_=0;refreshROIPage();}});l->addSpacing(S(8));
+        l->addWidget(new QLabel("Selected ROIs"));
+        roiList_=new QListWidget;
+        roiList_->setMinimumHeight(S(50));
+        roiList_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        l->addWidget(roiList_,1);
+        auto* deleteKey=new QShortcut(QKeySequence(Qt::Key_Delete),roiList_);
+        deleteKey->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(deleteKey,&QShortcut::activated,del,&QPushButton::click);
+        auto* ringLabel=new QLabel("Ring inner radius (selected ring only)");
+        ringLabel->setWordWrap(true);
+        l->addWidget(ringLabel);
+        roiInner_=new QSpinBox;
+        roiInner_->setRange(2,2000);
+        l->addWidget(roiInner_);
+
+        auto*mid=new QVBoxLayout;row->addWidget(panel(mid),1);roiImage_=new ImageView;mid->addWidget(roiImage_,1);connect(roiImage_->scene(),&QGraphicsScene::selectionChanged,this,[this]{if(!roiList_)return;for(int i=0;i<roiImage_->items.size();++i){if(roiImage_->items[i]->isSelected()){if(roiList_->currentRow()!=i)roiList_->setCurrentRow(i);return;}}});auto*z=new QHBoxLayout;mid->addLayout(z);auto* imageHint=new QLabel("Select an ROI, then drag its handles to resize or rotate it. Scroll to zoom.");
+        imageHint->setWordWrap(true);
+        z->addWidget(imageHint,1);auto*fit=btn("Fit Image");z->addWidget(fit);connect(fit,&QPushButton::clicked,this,[this]{roiImage_->fitInView(roiImage_->sceneRect(),Qt::KeepAspectRatio);});
+        auto* fixtureScroll=new QScrollArea;
+        fixtureScroll->setWidgetResizable(true);
+        fixtureScroll->setFrameShape(QFrame::NoFrame);
+        auto* fixtureLayout=new QVBoxLayout;
+        auto* fixturePanel=panel(fixtureLayout);
+        buildFixturePanel(fixtureLayout);
+        fixtureLayout->addStretch();
+        fixtureScroll->setWidget(fixturePanel);
+        const int scrollWidth=fixtureScroll->style()->pixelMetric(QStyle::PM_ScrollBarExtent);
+        fixtureScroll->setMinimumWidth(qMax(S(360),fixturePanel->minimumSizeHint().width()+scrollWidth));
+        row->addWidget(fixtureScroll);
+        connect(roiWindowCombo_,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this](int i){if(i>=0&&i<windows_.size()){active_=i;activeROI_=0;refreshROIPage();}});connect(roiList_,&QListWidget::currentRowChanged,this,[this](int i){activeROI_=i;for(int k=0;k<roiImage_->items.size();++k)roiImage_->items[k]->setSelected(k==i);if(i>=0&&i<windows_[active_].rois.size()){QSignalBlocker block(roiInner_);roiInner_->setValue(int(windows_[active_].rois[i].inner));}});connect(roiInner_,QOverload<int>::of(&QSpinBox::valueChanged),this,[this](int v){auto&rr=windows_[active_].rois;if(activeROI_>=0&&activeROI_<rr.size()&&rr[activeROI_].type==3){rr[activeROI_].inner=v;roiImage_->items[activeROI_]->roi.inner=v;roiImage_->items[activeROI_]->update();}});}
     void addROI(int type){if(original_.empty())return;ROI r;r.id=nextRoiId_++;r.type=type;int k=windows_[active_].rois.size();r.center=QPointF(original_.cols*(0.3+0.07*(k%5)),original_.rows*(0.3+0.07*(k%5)));r.width=std::max(30,original_.cols/5);r.height=type>=2?r.width:std::max(30,original_.rows/5);windows_[active_].rois.push_back(r);activeROI_=windows_[active_].rois.size()-1;refreshROIPage();}
     void refreshROIPage(){if(!roiImage_)return;useBlockImage();{QSignalBlocker block(roiWindowCombo_);roiWindowCombo_->clear();for(auto&w:windows_)roiWindowCombo_->addItem(w.name);roiWindowCombo_->setCurrentIndex(active_);}roiImage_->showImage(original_);roiList_->clear();const QStringList names={"Rect","Rotated Rect","Circle","Ring"};int idx=0;for(auto&r:windows_[active_].rois){auto*item=roiImage_->addROI(r);int current=idx++;item->changed=[this,item,current]{if(current<windows_[active_].rois.size())windows_[active_].rois[current]=item->roi;};roiList_->addItem(QString("ROI %1 — %2").arg(r.id).arg(names[r.type]));}if(!windows_[active_].rois.isEmpty()){roiList_->setCurrentRow(std::max(0,std::min(activeROI_,int(windows_[active_].rois.size())-1)));for(int i=0;i<roiImage_->items.size();++i)roiImage_->items[i]->setSelected(i==roiList_->currentRow());}showFixtureOnRoiPage();}
 
@@ -1001,7 +1484,6 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         refreshROIPage();
     }
     void buildFixturePanel(QVBoxLayout*r){
-        r->addSpacing(S(10));
         {auto*headRow=new QHBoxLayout;auto*head=new QLabel("Fixture (part alignment)");head->setStyleSheet("font-weight:700;");headRow->addWidget(head,1);
          auto*fixInfo=btn(QString::fromUtf8("\u24D8  Setup guide"));fixInfo->setToolTip("Step-by-step: draw the box, read the preview, set, teach, Test on folder, align the ROIs");
          fixInfo->setAccessibleName("Fixture setup guide");fixInfo->setStyleSheet("QPushButton { color: #0868dc; font-weight: bold; padding: 0px 8px; }");
@@ -1330,23 +1812,99 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
     void makePreprocessing(){QVBoxLayout*v;pageWidget(v);auto*title=new QLabel("Preprocessing — Selected ROI Only");title->setObjectName("PageTitle");v->addWidget(title);
         auto*select=new QHBoxLayout;v->addLayout(select);select->addWidget(new QLabel("Inspection Window:"));prepWindowCombo_=new QComboBox;prepWindowCombo_->setEnabled(false);select->addWidget(prepWindowCombo_);select->addWidget(new QLabel("ROI:"));prepRoiCombo_=new QComboBox;select->addWidget(prepRoiCombo_);select->addStretch();
         auto*row=new QHBoxLayout;v->addLayout(row,1);
-        auto*catalog=new QVBoxLayout;auto*catPanel=panel(catalog);catPanel->setMinimumWidth(S(210));catPanel->setMaximumWidth(S(265));row->addWidget(catPanel);
-        catalog->addWidget(new QLabel("Preprocessing Operations"));category_=new QComboBox;category_->addItems({"Threshold","Morphology","Filter","Edge","Enhancement","Color","Geometry"});catalog->addWidget(category_);operation_=new QComboBox;catalog->addWidget(operation_);auto*add=btn("+ Add to Pipeline",true);catalog->addWidget(add);auto*all=new QListWidget;all->setSelectionMode(QAbstractItemView::SingleSelection);catalog->addWidget(all,1);
-        connect(category_,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this,all]{operation_->clear();all->clear();for(auto&o:operations)if(category_->currentText()==o.group){operation_->addItem(o.name,int(o.op));all->addItem(o.name);}});category_->setCurrentIndex(1);category_->setCurrentIndex(0);connect(all,&QListWidget::currentRowChanged,operation_,&QComboBox::setCurrentIndex);
-        auto*settings=new QVBoxLayout;auto*settingsPanel=panel(settings);settingsPanel->setMinimumWidth(S(275));settingsPanel->setMaximumWidth(S(360));row->addWidget(settingsPanel);settings->addWidget(new QLabel("Pipeline (top to bottom)"));pipelineList_=new QListWidget;settings->addWidget(pipelineList_,2);auto*controls=new QHBoxLayout;settings->addLayout(controls);auto*up=btn("▲");auto*down=btn("▼");auto*remove=btn("Remove");controls->addWidget(up);controls->addWidget(down);controls->addWidget(remove);settings->addWidget(new QLabel("Selected Operation Parameters"));auto*scroll=new QScrollArea;scroll->setWidgetResizable(true);auto*pw=new QWidget;parameterForm_=new QFormLayout(pw);scroll->setWidget(pw);settings->addWidget(scroll,2);
-        auto*left=new QVBoxLayout;row->addWidget(panel(left),1);left->addWidget(new QLabel("ROI Original"));rawPreview_=new QLabel("Choose an ROI");rawPreview_->setObjectName("ImageDisplay");rawPreview_->setAlignment(Qt::AlignCenter);left->addWidget(rawPreview_,1);
-        auto*right=new QVBoxLayout;row->addWidget(panel(right),1);right->addWidget(new QLabel("ROI Processed Output"));outPreview_=new QLabel("Add an operation");outPreview_->setObjectName("ImageDisplay");outPreview_->setAlignment(Qt::AlignCenter);right->addWidget(outPreview_,1);
+        auto* settings=new QVBoxLayout;
+        auto* settingsPanel=panel(settings);
+        settingsPanel->setMinimumWidth(S(245));
+        settingsPanel->setMaximumWidth(S(320));
+        row->addWidget(settingsPanel);
+
+        settings->addWidget(new QLabel("Preprocessing Operations"));
+        category_=new QComboBox;
+        category_->addItems({"Threshold","Morphology","Filter","Edge","Enhancement","Color","Geometry"});
+        settings->addWidget(category_);
+        operation_=new QComboBox;
+        settings->addWidget(operation_);
+        const auto populateOperations=[this]{
+            operation_->clear();
+            for(const auto& op:operations)
+                if(category_->currentText()==op.group)operation_->addItem(op.name,int(op.op));
+        };
+        connect(category_,QOverload<int>::of(&QComboBox::currentIndexChanged),this,populateOperations);
+        populateOperations();
+        auto* add=btn("+ Add to Pipeline",true);
+        settings->addWidget(add);
+
+        settings->addWidget(new QLabel("Pipeline (top to bottom)"));
+        pipelineList_=new QListWidget;
+        settings->addWidget(pipelineList_,1);
+        auto* controls=new QHBoxLayout;
+        settings->addLayout(controls);
+        auto* up=btn("▲");
+        auto* down=btn("▼");
+        auto* remove=btn("Remove");
+        controls->addWidget(up);
+        controls->addWidget(down);
+        controls->addWidget(remove);
+        settings->addWidget(new QLabel("Selected Operation Parameters"));
+        auto* scroll=new QScrollArea;
+        scroll->setWidgetResizable(true);
+        auto* pw=new QWidget;
+        parameterForm_=new QFormLayout(pw);
+        scroll->setWidget(pw);
+        settings->addWidget(scroll,2);
+
+        const auto addPreview=[this,row](const QString& caption){
+            auto* layout=new QVBoxLayout;
+            row->addWidget(panel(layout),1);
+            auto* header=new QHBoxLayout;
+            layout->addLayout(header);
+            auto* title=new QLabel(caption);
+            title->setStyleSheet("font-weight: 600;");
+            header->addWidget(title,1);
+            auto* view=new ImageView;
+            view->setMinimumSize(S(220),S(200));
+            view->setFrameShape(QFrame::NoFrame);
+            view->setBackgroundBrush(QColor("#e9eef4"));
+            view->setDragMode(QGraphicsView::ScrollHandDrag);
+            view->setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
+            view->setToolTip("Scroll to zoom and drag to pan.");
+            layout->addWidget(view,1);
+            auto* out=new QToolButton;
+            out->setText("−");
+            out->setToolTip("Zoom out");
+            header->addWidget(out);
+            connect(out,&QToolButton::clicked,view,[view]{view->zoom(1.0/1.2);});
+            auto* in=new QToolButton;
+            in->setText("+");
+            in->setToolTip("Zoom in");
+            header->addWidget(in);
+            connect(in,&QToolButton::clicked,view,[view]{view->zoom(1.2);});
+            auto* fit=new QToolButton;
+            fit->setText("Fit");
+            fit->setToolTip("Fit the whole preview");
+            header->addWidget(fit);
+            connect(fit,&QToolButton::clicked,view,&ImageView::fitImage);
+            return view;
+        };
+        rawPreview_=addPreview("Original ROI");
+        outPreview_=addPreview("Processed ROI");
         auto*bottom=new QHBoxLayout;v->addLayout(bottom);pipelineStatus_=new QLabel("Select window and ROI");bottom->addWidget(pipelineStatus_,1);autoPreview_=new QCheckBox("Auto preview");autoPreview_->setChecked(true);bottom->addWidget(autoPreview_);auto*apply=btn("Apply Now");bottom->addWidget(apply);auto*save=btn("Save Pipeline",true);bottom->addWidget(save);
         timer_=new QTimer(this);timer_->setSingleShot(true);timer_->setInterval(130);connect(timer_,&QTimer::timeout,this,[this]{processROI();});auto refresh=[this]{if(autoPreview_->isChecked())timer_->start();};
-        connect(prepWindowCombo_,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this](int i){if(i<0||i>=windows_.size())return;active_=i;refreshPrepPage();});connect(prepRoiCombo_,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{processROI();});
+        connect(prepWindowCombo_,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this](int i){if(i<0||i>=windows_.size())return;active_=i;refreshPrepPage();});connect(prepRoiCombo_,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{processROI(false);});
         connect(add,&QPushButton::clicked,this,[this,refresh]{if(operation_->currentIndex()<0)return;sv_preprocessing_step s;s.op=Op(operation_->currentData().toInt());if(s.op==Op::CropROI&&!original_.empty())s.crop=cv::Rect(0,0,original_.cols,original_.rows);windows_[active_].steps.push_back(s);refreshPipelineList(int(windows_[active_].steps.size())-1);refresh();});
         connect(up,&QPushButton::clicked,this,[this,refresh]{int i=pipelineList_->currentRow();auto &s=windows_[active_].steps;if(i>0){std::swap(s[i],s[i-1]);refreshPipelineList(i-1);refresh();}});connect(down,&QPushButton::clicked,this,[this,refresh]{int i=pipelineList_->currentRow();auto&s=windows_[active_].steps;if(i>=0&&i+1<int(s.size())){std::swap(s[i],s[i+1]);refreshPipelineList(i+1);refresh();}});connect(remove,&QPushButton::clicked,this,[this,refresh]{int i=pipelineList_->currentRow();auto&s=windows_[active_].steps;if(i>=0&&i<int(s.size())){s.erase(s.begin()+i);refreshPipelineList(std::min(i,int(s.size())-1));refresh();}});
         connect(pipelineList_,&QListWidget::currentRowChanged,this,[this]{buildParameters();});connect(pipelineList_,&QListWidget::itemChanged,this,[this,refresh](QListWidgetItem*item){int i=pipelineList_->row(item);auto&s=windows_[active_].steps;if(i>=0&&i<int(s.size())){s[i].enabled=item->checkState()==Qt::Checked;refresh();}});
         connect(autoPreview_,&QCheckBox::toggled,this,[this](bool b){if(b)processROI();});connect(apply,&QPushButton::clicked,this,[this]{processROI();});connect(save,&QPushButton::clicked,this,[this]{saveProject();});
     }
-    void refreshPrepPage(){if(!prepWindowCombo_)return;useBlockImage();{QSignalBlocker b(prepWindowCombo_);prepWindowCombo_->clear();for(auto&w:windows_)prepWindowCombo_->addItem(w.name);prepWindowCombo_->setCurrentIndex(active_);} {QSignalBlocker b(prepRoiCombo_);prepRoiCombo_->clear();for(auto&r:windows_[active_].rois)prepRoiCombo_->addItem(QString("ROI %1 — %2").arg(r.id).arg(QStringList{"Rect","Rotated Rect","Circle","Ring"}.at(r.type)));}refreshPipelineList();processROI();}
+    void refreshPrepPage(){if(!prepWindowCombo_)return;useBlockImage();{QSignalBlocker b(prepWindowCombo_);prepWindowCombo_->clear();for(auto&w:windows_)prepWindowCombo_->addItem(w.name);prepWindowCombo_->setCurrentIndex(active_);} {QSignalBlocker b(prepRoiCombo_);prepRoiCombo_->clear();for(auto&r:windows_[active_].rois)prepRoiCombo_->addItem(QString("ROI %1 — %2").arg(r.id).arg(QStringList{"Rect","Rotated Rect","Circle","Ring"}.at(r.type)));}refreshPipelineList();processROI(false);}
     void refreshPipelineList(int row=-1){QSignalBlocker b(pipelineList_);pipelineList_->clear();const auto&s=windows_[active_].steps;for(const auto&st:s){auto*i=new QListWidgetItem(opname(st.op));i->setFlags(i->flags()|Qt::ItemIsUserCheckable);i->setCheckState(st.enabled?Qt::Checked:Qt::Unchecked);pipelineList_->addItem(i);}if(!s.empty())pipelineList_->setCurrentRow(row<0?0:std::min(row,int(s.size())-1));buildParameters();}
-    void buildParameters(){clearForm(parameterForm_);int index=pipelineList_->currentRow();auto&s=windows_[active_].steps;if(index<0||index>=int(s.size()))return;auto&step=s[index];auto changed=[this]{if(autoPreview_->isChecked())timer_->start();};
+    void buildParameters(){clearForm(parameterForm_);int index=pipelineList_->currentRow();auto&s=windows_[active_].steps;if(index<0||index>=int(s.size())){
+            auto* hint=new QLabel(s.empty()?"Add an operation to edit its parameters.":"Select a pipeline step to edit its parameters.");
+            hint->setWordWrap(true);
+            parameterForm_->addRow(hint);
+            return;
+        }
+        auto&step=s[index];auto changed=[this]{if(autoPreview_->isChecked())timer_->start();};
         auto integer=[&](QString title,int sv_preprocessing_step::*field,int mn,int mx){auto*w=new QSpinBox;w->setRange(mn,mx);w->setValue(step.*field);parameterForm_->addRow(title,w);connect(w,QOverload<int>::of(&QSpinBox::valueChanged),this,[this,index,field,changed](int v){auto&steps=windows_[active_].steps;if(index<int(steps.size())){steps[index].*field=v;changed();}});};
         auto real=[&](QString title,double sv_preprocessing_step::*field,double mn,double mx){auto*w=new QDoubleSpinBox;w->setRange(mn,mx);w->setDecimals(3);w->setValue(step.*field);parameterForm_->addRow(title,w);connect(w,QOverload<double>::of(&QDoubleSpinBox::valueChanged),this,[this,index,field,changed](double v){auto&steps=windows_[active_].steps;if(index<int(steps.size())){steps[index].*field=v;changed();}});};
         auto boolean=[&](QString title,bool sv_preprocessing_step::*field){auto*w=new QCheckBox;w->setChecked(step.*field);parameterForm_->addRow(title,w);connect(w,&QCheckBox::toggled,this,[this,index,field,changed](bool v){auto&steps=windows_[active_].steps;if(index<int(steps.size())){steps[index].*field=v;changed();}});};
@@ -1373,10 +1931,98 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         if(op==Op::Affine||op==Op::Perspective){int rows=op==Op::Affine?2:3;for(int r=0;r<rows;++r)for(int c=0;c<3;++c){auto*w=new QDoubleSpinBox;w->setDecimals(4);w->setRange(-100000,100000);w->setValue(op==Op::Affine?step.affine(r,c):step.perspective(r,c));parameterForm_->addRow(QString("M(%1,%2)").arg(r).arg(c),w);connect(w,QOverload<double>::of(&QDoubleSpinBox::valueChanged),this,[this,index,op,r,c,changed](double v){auto&step=windows_[active_].steps[index];if(op==Op::Affine)step.affine(r,c)=v;else step.perspective(r,c)=v;changed();});}}
         if(op==Op::BGR2Gray||op==Op::HistEqualize||op==Op::GrayNormalize8||op==Op::AutoCanny)parameterForm_->addRow(new QLabel("No parameters"));
     }
-    void processROI(){if(!rawPreview_)return;if(original_.empty()){preview_.release();setPic(rawPreview_,original_);setPic(outPreview_,original_);pipelineStatus_->setText("Assigned image source is missing");return;}int index=prepRoiCombo_->currentIndex();if(index<0||index>=windows_[active_].rois.size()){rawPreview_->setText("Add an ROI in previous step");outPreview_->setText("No ROI");return;}
-        cv::Mat region=roiImage(original_,windows_[active_].rois[index]);if(region.empty()){pipelineStatus_->setText("Invalid ROI");return;}setPic(rawPreview_,region);std::string error;QElapsedTimer watch;watch.start();bool ok=run_pipeline(region,windows_[active_].steps,preview_,error);if(ok){setPic(outPreview_,preview_);pipelineStatus_->setText(QString("%1×%2 → %3×%4 | %5 ms | %6 stages").arg(region.cols).arg(region.rows).arg(preview_.cols).arg(preview_.rows).arg(watch.elapsed()).arg(windows_[active_].steps.size()));}else{preview_.release();outPreview_->setText("Processing error");pipelineStatus_->setText(QString::fromStdString(error).left(170));}}
+    void processROI(bool preserveZoom=true){
+        if(!rawPreview_)return;
+        const auto clearPreviews=[this](const QString& message){
+            preview_.release();
+            rawPreview_->showImage(cv::Mat());
+            outPreview_->showImage(cv::Mat());
+            pipelineStatus_->setText(message);
+        };
+        if(original_.empty()){
+            clearPreviews("Assigned image source is missing");
+            return;
+        }
+        const auto& window=windows_[active_];
+        const int index=prepRoiCombo_->currentIndex();
+        if(index<0||index>=window.rois.size()){
+            clearPreviews("Add an ROI in ROI Selection");
+            return;
+        }
+        const auto& roi=window.rois[index];
+        const cv::Rect crop=roiCropBox(roi,original_.size());
+        if(crop.empty()){
+            clearPreviews("Invalid ROI");
+            return;
+        }
+        const cv::Mat mask=roiMask(original_.size(),roi);
+        const cv::Rect visible=cv::boundingRect(mask(crop));
+        if(visible.empty()){
+            clearPreviews("Invalid ROI");
+            return;
+        }
+        // Keep the pipeline input and coordinates identical to roiImage().
+        cv::Mat region=cv::Mat::zeros(crop.size(),original_.type());
+        original_(crop).copyTo(region,mask(crop));
+        rawPreview_->showImage(region(visible),preserveZoom);
 
-    // Detection setup is configuration-only until concrete .h/.cpp adapters are provided.
+        std::string error;
+        QElapsedTimer watch;
+        watch.start();
+        if(!run_pipeline(region,window.steps,preview_,error)||preview_.empty()){
+            preview_.release();
+            outPreview_->showImage(cv::Mat());
+            pipelineStatus_->setText(error.empty()?"No processed output":QString::fromStdString(error).left(170));
+            return;
+        }
+        const auto changesGeometry=[](const sv_preprocessing_step& step){
+            if(!step.enabled)return false;
+            return step.op==Op::Mirror||step.op==Op::Rotate||step.op==Op::CropROI||
+                   step.op==Op::Affine||step.op==Op::Perspective;
+        };
+        // A transformed output needs its own coordinate frame.
+        const bool sameGeometry=preview_.size()==region.size()&&
+            std::none_of(window.steps.begin(),window.steps.end(),changesGeometry);
+        const cv::Mat output=sameGeometry?preview_(visible):preview_;
+        outPreview_->showImage(output,preserveZoom);
+        pipelineStatus_->setText(QString("%1×%2 → %3×%4 | %5 ms | %6 stages")
+            .arg(visible.width).arg(visible.height).arg(output.cols).arg(output.rows)
+            .arg(watch.elapsed()).arg(window.steps.size()));
+    }
+
+    void addInspectionPreviewToolbar(QVBoxLayout* layout,ImageView* view,const QString& title){
+        auto* bar=new QHBoxLayout;
+        layout->addLayout(bar);
+        auto* heading=new QLabel(title);
+        heading->setStyleSheet("font-weight: 600;");
+        bar->addWidget(heading,1);
+
+        auto* zoomOut=new QToolButton;
+        zoomOut->setText("−");
+        zoomOut->setToolTip("Zoom out");
+        bar->addWidget(zoomOut);
+        connect(zoomOut,&QToolButton::clicked,view,[view]{view->zoom(1.0/1.2);});
+
+        auto* zoomIn=new QToolButton;
+        zoomIn->setText("+");
+        zoomIn->setToolTip("Zoom in");
+        bar->addWidget(zoomIn);
+        connect(zoomIn,&QToolButton::clicked,view,[view]{view->zoom(1.2);});
+
+        auto* fit=new QToolButton;
+        fit->setText("Fit");
+        fit->setToolTip("Fit the preview");
+        bar->addWidget(fit);
+        connect(fit,&QToolButton::clicked,view,&ImageView::fitImage);
+
+        view->setMinimumSize(S(250),S(200));
+        view->setFrameShape(QFrame::NoFrame);
+        view->setBackgroundBrush(QColor("#e9eef4"));
+        view->setDragMode(QGraphicsView::ScrollHandDrag);
+        view->setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
+        view->setToolTip("Scroll to zoom and drag the background to pan.");
+    }
+
     void makeDetection(){
         QVBoxLayout*root;pageWidget(root);
         auto*title=new QLabel("Detection and Relationships — Configure Inspection Block");title->setObjectName("PageTitle");root->addWidget(title);
@@ -1387,33 +2033,43 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         // Splitter, so the columns can be dragged wider or narrower; the
         // detection image takes all extra width by default.
         auto*body=new QSplitter(Qt::Horizontal);body->setChildrenCollapsible(false);v->addWidget(body,1);
-        auto*catalogLayout=new QVBoxLayout;auto*catalogPanel=panel(catalogLayout);catalogPanel->setMinimumWidth(S(200));catalogPanel->setMaximumWidth(S(420));body->addWidget(catalogPanel);
-        catalogLayout->addWidget(new QLabel("Detection Features"));
+        auto* sidebar=new QTabWidget;
+        sidebar->setDocumentMode(true);
+        sidebar->setMinimumWidth(S(290));
+        sidebar->setMaximumWidth(S(520));
+        body->addWidget(sidebar);
+
+        auto* catalogLayout=new QVBoxLayout;
+        sidebar->addTab(panel(catalogLayout),"Add Features");
         detSearch_=new QLineEdit;detSearch_->setPlaceholderText("Search detection, measurement, deep learning, OCR, code...");catalogLayout->addWidget(detSearch_);
         detCategory_=new QComboBox;detCategory_->addItems({"All","Existence","Measurement","Deep Learning","OCR","Code","Others"});catalogLayout->addWidget(detCategory_);
         detCatalog_=new QListWidget;catalogLayout->addWidget(detCatalog_,1);
         auto*add=btn("+ Add Selected Feature",true);catalogLayout->addWidget(add);
-        auto*middleLayout=new QVBoxLayout;auto*middle=panel(middleLayout);middle->setMinimumWidth(S(270));middle->setMaximumWidth(S(620));body->addWidget(middle);
-        middleLayout->addWidget(new QLabel("Added Detection Features"));detAdded_=new QListWidget;detAdded_->setSelectionMode(QAbstractItemView::ExtendedSelection);middleLayout->addWidget(detAdded_,1);
-        auto*createRel=btn("+ Create relationships from selected features",true);middleLayout->addWidget(createRel);
+        auto* middleLayout=new QVBoxLayout;
+        const int configureTab=sidebar->addTab(panel(middleLayout),"Configure");
+        middleLayout->setSpacing(S(9));
+        middleLayout->addWidget(new QLabel("Added Detection Features"));detAdded_=new QListWidget;detAdded_->setSelectionMode(QAbstractItemView::ExtendedSelection);detAdded_->setMinimumHeight(S(55));detAdded_->setMaximumHeight(S(140));middleLayout->addWidget(detAdded_,1);
+        auto*createRel=btn("Create Relationship");createRel->setToolTip("Create relationships from the selected detection features.");
         auto*actions=new QHBoxLayout;middleLayout->addLayout(actions);
-        auto*up=btn("▲");auto*down=btn("▼");auto*remove=btn("Delete");actions->addWidget(up);actions->addWidget(down);actions->addWidget(remove);
-        middleLayout->addWidget(new QLabel("Selected Feature Parameters"));auto*scroll=new QScrollArea;scroll->setWidgetResizable(true);auto*paramWidget=new QWidget;detParams_=new QFormLayout(paramWidget);scroll->setWidget(paramWidget);middleLayout->addWidget(scroll,4);
-        auto*rightLayout=new QVBoxLayout;body->addWidget(panel(rightLayout));
-        body->setStretchFactor(0,0);body->setStretchFactor(1,0);body->setStretchFactor(2,1);
-        body->setSizes({S(230),S(310),S(1300)});
-        auto*viewRow=new QHBoxLayout;
-        rightLayout->addLayout(viewRow);
-        // Word-wrapped: unwrapped, this caption alone needed ~690 px, which pinned
-        // every splitter column at its minimum on a 1280-wide screen, so no
-        // splitter handle could be dragged.
-        {auto*caption=new QLabel("Detection Image — drag ROI to move, drag squares to resize, red handle to rotate");
-         caption->setWordWrap(true);caption->setMinimumWidth(120);viewRow->addWidget(caption,1);}
-        auto*zoomIn=btn("Zoom +");auto*zoomOut=btn("Zoom -");auto*fit=btn("Fit");
-        viewRow->addWidget(zoomIn);viewRow->addWidget(zoomOut);viewRow->addWidget(fit);
+        auto*up=btn("▲");auto*down=btn("▼");auto*remove=btn("Delete");up->setToolTip("Move feature up");
+        down->setToolTip("Move feature down");
+        up->setMaximumWidth(S(42));down->setMaximumWidth(S(42));
+        actions->addWidget(up);actions->addWidget(down);actions->addWidget(remove);
+        auto*openWin=btn(QString::fromUtf8("Open \u29C9"));openWin->setToolTip("Open the selected feature in its own window, with a bigger image.\nDouble-clicking a feature does the same.");
+        connect(openWin,&QPushButton::clicked,this,[this]{openToolWindow();});
+        // Second row: the sidebar is narrow, five buttons in one row get cut off.
+        auto*actions2=new QHBoxLayout;middleLayout->addLayout(actions2);actions2->addWidget(openWin,1);actions2->addWidget(createRel,1);
+        detParamBox_=new QWidget;{auto*pb=new QVBoxLayout(detParamBox_);pb->setContentsMargins(0,0,0,0);
+         pb->addWidget(new QLabel("Selected Feature Parameters"));auto*scroll=new QScrollArea;scroll->setWidgetResizable(true);auto*paramWidget=new QWidget;detParams_=new QFormLayout(paramWidget);scroll->setWidget(paramWidget);pb->addWidget(scroll,1);
+         detParamFooter_=new QWidget;auto*fl=new QHBoxLayout(detParamFooter_);fl->setContentsMargins(0,S(4),0,0);pb->addWidget(detParamFooter_);}
+        middleLayout->addWidget(detParamBox_,4);detMiddleLayout_=middleLayout;detBody_=body;
+        auto*rightLayout=new QVBoxLayout;detRightPanel_=panel(rightLayout);body->addWidget(detRightPanel_);
+        body->setStretchFactor(0,0);
+        body->setStretchFactor(1,1);
+        body->setSizes({S(335),S(1200)});
         detLineView_=new ImageView;
-        detLineView_->setMinimumSize(S(300),S(240));
-        detLineView_->setDragMode(QGraphicsView::ScrollHandDrag);
+        addInspectionPreviewToolbar(rightLayout,detLineView_,"Detection Preview");
+        detLineView_->setToolTip("Scroll to zoom. Drag the background to pan, or drag ROI handles to edit.");
         detLineView_->setViewportUpdateMode(QGraphicsView::FullViewportUpdate);
         // Second splitter: drag the border between the image and the info panel.
         auto*imageAndInfo=new QSplitter(Qt::Horizontal);imageAndInfo->setChildrenCollapsible(false);
@@ -1422,15 +2078,49 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         auto*infoPanel=new QFrame;
         infoPanel->setMinimumWidth(S(200));infoPanel->setMaximumWidth(S(480));
         auto*infoLayout=new QVBoxLayout(infoPanel);
-        auto*infoTitle=new QLabel("Available Info / Measurements");infoTitle->setStyleSheet("font-weight:700;");infoLayout->addWidget(infoTitle);
+        // Header: title + minimize / maximize icons. Minimized, the panel folds
+        // to a thin "Info" strip at the edge; maximized, the table gets most of
+        // the width. Works the same in a feature's own window.
+        auto*infoHead=new QHBoxLayout;infoHead->setSpacing(S(2));infoLayout->addLayout(infoHead);
+        auto*infoTitle=new QLabel("Info / Measurements");infoTitle->setStyleSheet("font-weight:700;");infoTitle->setToolTip("Available Info / Measurements for the selected feature");infoHead->addWidget(infoTitle,1);
+        auto*scaleRow=new QHBoxLayout;scaleRow->setSpacing(S(4));
+        auto* scaleLabel=new QLabel("mm / px");scaleLabel->setToolTip("Millimetres per pixel for the selected feature. Empty = pixels only.");
+        scaleRow->addWidget(scaleLabel);
+        featureScaleEdit_=new QLineEdit;
+        featureScaleEdit_->setEnabled(false);
+        featureScaleEdit_->setAccessibleName("Millimeters per pixel");
+        featureScaleEdit_->setFixedWidth(S(86));
+        auto* validator=new QDoubleValidator(featureScaleEdit_);
+        validator->setBottom(0.0);
+        validator->setLocale(QLocale::c());
+        featureScaleEdit_->setValidator(validator);
+        scaleLabel->setBuddy(featureScaleEdit_);
+        scaleRow->addWidget(featureScaleEdit_);scaleRow->addStretch();
+        connect(featureScaleEdit_,&QLineEdit::textEdited,this,[this](const QString& text){
+            auto* feature=selectedScaleFeature();
+            if(!feature||feature->instanceId!=scaleEditorFeatureId_)return;
+            bool ok=false;
+            const double scale=QLocale::c().toDouble(text,&ok);
+            if(!text.isEmpty()&&(!featureScaleEdit_->hasAcceptableInput()||
+                                 !ok||!std::isfinite(scale)||scale<0))return;
+            feature->mmPerPixel=text.isEmpty()?0.0:scale;
+            updateMeasurementRows();
+        });
+        connect(featureScaleEdit_,&QLineEdit::editingFinished,this,[this]{
+            if(!featureScaleEdit_->hasFocus())syncFeatureScaleEditor();
+        });
+        auto*infoMax=new QToolButton;infoMax->setAutoRaise(true);infoMax->setIconSize(QSize(S(20),S(20)));infoMax->setIcon(panelIcon(1));infoMax->setToolTip("Maximize the info panel");infoMax->setCursor(Qt::PointingHandCursor);
+        auto*infoMin=new QToolButton;infoMin->setAutoRaise(true);infoMin->setIconSize(QSize(S(20),S(20)));infoMin->setIcon(panelIcon(0));infoMin->setToolTip("Minimize the info panel");infoMin->setCursor(Qt::PointingHandCursor);
+        infoHead->addWidget(infoMax,0,Qt::AlignTop);infoHead->addWidget(infoMin,0,Qt::AlignTop);infoLayout->addLayout(scaleRow);
         auto*infoHelp=new QLabel("Tick to display a measurement. Each detection has its own selection.");infoHelp->setWordWrap(true);infoLayout->addWidget(infoHelp);
-        measurementTable_=new QTableWidget(0,5);
-        measurementTable_->setHorizontalHeaderLabels({"Show","Measurement","Value","Min","Max"});
+        measurementTable_=new QTableWidget(0,6);
+        measurementTable_->setHorizontalHeaderLabels({"Show","Measurement","Value / px","mm / mm²","Min","Max"});
         measurementTable_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Fixed);
         measurementTable_->setColumnWidth(0,S(49));
         measurementTable_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);
         measurementTable_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);
-        for (int column : {3, 4}) {
+        measurementTable_->horizontalHeader()->setSectionResizeMode(3,QHeaderView::ResizeToContents);
+        for (int column : {4, 5}) {
             measurementTable_->horizontalHeader()->setSectionResizeMode(column, QHeaderView::Interactive);
             measurementTable_->setColumnWidth(column, S(65));
             measurementTable_->hideColumn(column);
@@ -1440,11 +2130,26 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         measurementTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
         infoLayout->addWidget(measurementTable_,1);
         imageAndInfo->addWidget(infoPanel);
-        imageAndInfo->setStretchFactor(0,1);imageAndInfo->setStretchFactor(1,0);
-        imageAndInfo->setSizes({S(1000),S(230)});
+        auto*infoStrip=new QToolButton;infoStrip->setIcon(panelIcon(2));infoStrip->setIconSize(QSize(S(20),S(20)));infoStrip->setText("Info");
+        infoStrip->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);infoStrip->setToolTip("Show the info panel");infoStrip->setCursor(Qt::PointingHandCursor);
+        infoStrip->setFixedWidth(S(46));infoStrip->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Expanding);
+        infoStrip->setStyleSheet("QToolButton{border:1px solid palette(mid);border-radius:4px;padding-top:8px;}QToolButton:hover{background:palette(midlight);}");
+        imageAndInfo->addWidget(infoStrip);infoStrip->hide();
+        imageAndInfo->setStretchFactor(0,1);imageAndInfo->setStretchFactor(1,0);imageAndInfo->setStretchFactor(2,0);
+        imageAndInfo->setSizes({S(1000),S(230),S(46)});
+        {   auto normal=[=]{infoPanel->setMaximumWidth(S(480));infoMax->setIcon(panelIcon(1));infoMax->setToolTip("Maximize the info panel");
+                const int w=imageAndInfo->width();imageAndInfo->setSizes({std::max(S(300),w-S(250)),S(250),S(46)});};
+            connect(infoMin,&QToolButton::clicked,this,[=]{infoPanel->hide();infoStrip->show();if(detLineView_)QTimer::singleShot(0,this,[this]{detLineView_->fitImage();});});
+            connect(infoStrip,&QToolButton::clicked,this,[=]{infoStrip->hide();infoPanel->show();normal();if(detLineView_)QTimer::singleShot(0,this,[this]{detLineView_->fitImage();});});
+            connect(infoMax,&QToolButton::clicked,this,[=]{
+                if(infoPanel->maximumWidth()>S(480)){normal();}
+                else{infoPanel->setMaximumWidth(QWIDGETSIZE_MAX);infoMax->setIcon(panelIcon(3));infoMax->setToolTip("Restore the info panel");
+                    const int w=imageAndInfo->width();imageAndInfo->setSizes({w*35/100,w*65/100,S(46)});}
+                if(detLineView_)QTimer::singleShot(0,this,[this]{detLineView_->fitImage();});});
+        }
         connect(measurementTable_,&QTableWidget::itemChanged,this,[this](QTableWidgetItem* item){
             if (!item || !detAdded_) return;
-            if (item->column() >= 3) {
+            if (item->column() >= 4) {
                 const int row = detAdded_->currentRow();
                 auto& features = windows_[active_].detections;
                 if (row < 0 || row >= features.size() || features[row].name != "Thread Points") return;
@@ -1478,13 +2183,10 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
             updateMeasurementRows();
             if (feature.name == "Thread Points") detLineTimer_->start();
         });
-        connect(zoomIn,&QPushButton::clicked,this,[this]{detLineView_->zoom(1.2);});
-        connect(zoomOut,&QPushButton::clicked,this,[this]{detLineView_->zoom(1.0/1.2);});
-        connect(fit,&QPushButton::clicked,this,[this]{detLineView_->fitImage();});
         detLineResult_=new QLabel("Add and select Line Existence to calibrate the line search.");detLineResult_->setWordWrap(true);rightLayout->addWidget(detLineResult_);
         detLineTimer_=new QTimer(this);detLineTimer_->setSingleShot(true);detLineTimer_->setInterval(130);
         connect(detLineTimer_,&QTimer::timeout,this,[this]{refreshDetectionPreview();});
-        detStatus_=new QLabel("Choose a feature on the left. Algorithm execution will be integrated later.");detStatus_->setWordWrap(true);rightLayout->addWidget(detStatus_);
+        detStatus_=new QLabel("Choose a feature on the left, then click + Add Selected Feature.");detStatus_->setWordWrap(true);rightLayout->addWidget(detStatus_);
         auto*bottom=new QHBoxLayout;v->addLayout(bottom);bottom->addStretch();auto*save=btn("Save Project",true);bottom->addWidget(save);
         connect(save,&QPushButton::clicked,this,[this]{saveProject();});
         connect(detWindow_,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this](int i){if(i<0||i>=windows_.size())return;active_=i;refreshDetectionPage();});
@@ -1494,6 +2196,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
             if(selected<0 || selected>=windows_[active_].detections.size())return;
             auto &f=windows_[active_].detections[selected];
             if(isCalibration(f))return; // Calibration has no ROI; keep the selector for the next feature.
+            if(f.roiLocked){syncSelectedDetectionRoi();lockedRoiPoke();return;}
             int newId=detRoi_->itemData(index).toInt();
             if(f.roiId!=newId){
                 f.roiId=newId;
@@ -1515,21 +2218,22 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
             refreshDetectionCatalog();
         });
         connect(detSearch_,&QLineEdit::textChanged,this,[this]{refreshDetectionCatalog();});
-        connect(add,&QPushButton::clicked,this,[this]{
+        connect(add,&QPushButton::clicked,this,[this,sidebar,configureTab]{
             if(!detCatalog_->currentItem())return;auto*item=detCatalog_->currentItem();
             DetectionFeature f;f.instanceId=nextDetectionId_++;f.name=item->text();f.category=item->data(Qt::UserRole).toString();
             if(isCalibration(f)){
                 auto& list=windows_[active_].detections;
-                for(int k=0;k<list.size();++k)if(isCalibration(list[k])){refreshDetectionAdded(k);QMessageBox::information(this,"Calibration","One calibration per block. Edit the existing feature.");return;}
-                f.extraParams={0.,0.};list.prepend(f);refreshDetectionAdded(0);return;
+                for(int k=0;k<list.size();++k)if(isCalibration(list[k])){refreshDetectionAdded(k);sidebar->setCurrentIndex(configureTab);QMessageBox::information(this,"Calibration","One calibration per block. Edit the existing feature.");return;}
+                f.extraParams={0.,0.};list.prepend(f);refreshDetectionAdded(0);sidebar->setCurrentIndex(configureTab);return;
             }
             const auto& rois=windows_[active_].rois;
             if(rois.isEmpty()){
                 QMessageBox::information(this,"Detection","Add an ROI on the ROI Selection page before adding this feature.");
                 return;
             }
-            int idx=detRoi_->currentIndex();
-            if(idx<0||idx>=rois.size())idx=0;
+            // Which ROI? One ROI: that one. Several: ask, with a picture of each.
+            int idx=rois.size()==1?0:chooseRoiForFeature(f.name,detRoi_->currentIndex());
+            if(idx<0||idx>=rois.size())return;   // cancelled: nothing added
             f.roiId=rois[idx].id;
             if(f.name=="Line Existence" && idx>=0){
                 cv::Mat region=roiImage(original_,windows_[active_].rois[idx]);cv::Mat processed;std::string err;
@@ -1553,6 +2257,8 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
             if(f.name=="Code Detection"){f.extraParams=sv_code_detection::defaultNumbers();f.textParams=sv_code_detection::defaultTexts();}
             if(sv_deep_learning::Model dm;sv_deep_learning::modelOf(f.name,&dm)){f.extraParams=sv_deep_learning::defaultNumbers(dm);f.textParams=sv_deep_learning::defaultTexts(dm);}
             windows_[active_].detections.append(f);refreshDetectionAdded(windows_[active_].detections.size()-1);
+            sidebar->setCurrentIndex(configureTab);
+            if(f.name=="OCR Tool")QTimer::singleShot(0,this,[this]{openToolWindow();});   // OCR opens in its own window
         });
         connect(up,&QPushButton::clicked,this,[this]{int i=detAdded_->currentRow();auto&d=windows_[active_].detections;if(i>0&&!isCalibration(d[i])&&!isCalibration(d[i-1])){qSwap(d[i],d[i-1]);refreshDetectionAdded(i-1);}});
         connect(down,&QPushButton::clicked,this,[this]{int i=detAdded_->currentRow();auto&d=windows_[active_].detections;if(i>=0&&i+1<d.size()&&!isCalibration(d[i])&&!isCalibration(d[i+1])){qSwap(d[i],d[i+1]);refreshDetectionAdded(i+1);}});
@@ -1562,6 +2268,15 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
             buildDetectionParameters();
             refreshDetectionPreview();
         });
+        // Clicking an OCR Tool opens it in its own window (not when the click is on
+        // its on/off box); double-clicking any feature does the same.
+        connect(detAdded_,&QListWidget::itemClicked,this,[this](QListWidgetItem*item){
+            const int i=detAdded_->row(item);const auto&d=windows_[active_].detections;
+            if(i<0||i>=d.size()||d[i].name!="OCR Tool")return;
+            const QPoint at=detAdded_->viewport()->mapFromGlobal(QCursor::pos());
+            if(at.x()-detAdded_->visualItemRect(item).left()<S(26))return;
+            QTimer::singleShot(0,this,[this]{openToolWindow();});});
+        connect(detAdded_,&QListWidget::itemDoubleClicked,this,[this]{QTimer::singleShot(0,this,[this]{openToolWindow();});});
         connect(detAdded_,&QListWidget::itemChanged,this,[this](QListWidgetItem*item){int i=detAdded_->row(item);if(i>=0&&i<windows_[active_].detections.size()){auto& f=windows_[active_].detections[i];f.enabled=item->checkState()==Qt::Checked;if(isCalibration(f))refreshDetectionPreview();}});
         auto*relationPage=new QWidget;auto*relationLayout=new QVBoxLayout(relationPage);makeRelationships(relationLayout);detectionTabs_->addTab(relationPage,"Relationship Matrix");
         connect(detectionTabs_,&QTabWidget::currentChanged,this,[this](int i){if(i==1)refreshRelationshipPage();});
@@ -1635,7 +2350,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
     }
     QString detectionDisplayName(const DetectionFeature&f) const {
         if(isCalibration(f))return QString("Calibration #%1 | Whole block").arg(f.instanceId);
-        return QString("%1 #%2  |  ROI %3").arg(f.name).arg(f.instanceId).arg(f.roiId);
+        return QString("%1 #%2  |  ROI %3%4").arg(f.name).arg(f.instanceId).arg(f.roiId).arg(f.roiLocked?QString::fromUtf8("  \u2714 fixed"):QString());
     }
     void refreshDetectionAdded(int selected=0){
         if(!detAdded_)return;QSignalBlocker block(detAdded_);detAdded_->clear();
@@ -1666,7 +2381,12 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
             auto* hint=new QLabel("Measure a known reference at the same camera, focus and magnification. Example: 1000 px = 10 mm. Applies to this entire block. Untick or delete Calibration for pixel-only output. Existing inspection tolerances remain in pixels.");hint->setWordWrap(true);detParams_->addRow(hint);
             const double k=calibrationScale(windows_[active_]);ratio->setText(k>0?QString::number(k,'g',12):"Inactive / enter two positive lengths");
         }else{
-            auto*roi=new QComboBox;for(const auto&r:windows_[active_].rois)roi->addItem(QString("ROI %1").arg(r.id),r.id);int idx=roi->findData(d[i].roiId);roi->setCurrentIndex(idx);detParams_->addRow("ROI",roi);
+            auto*roi=new QComboBox;for(const auto&r:windows_[active_].rois)roi->addItem(QString("ROI %1").arg(r.id),r.id);int idx=roi->findData(d[i].roiId);roi->setCurrentIndex(idx);
+            // ROI combo with the "Fix ROI" icon beside it: an ROI square with a tick.
+            auto*fix=new QToolButton;fix->setCheckable(true);fix->setChecked(d[i].roiLocked);fix->setAutoRaise(true);
+            fix->setIconSize(QSize(S(22),S(22)));fix->setIcon(roiFixIcon(d[i].roiLocked));fix->setCursor(Qt::PointingHandCursor);
+            fix->setToolTip(d[i].roiLocked?"ROI fixed - it stays where it is. Click to release it.":"Fix ROI - keep this ROI and its box where they are.");
+            {auto*row=new QWidget;auto*h=new QHBoxLayout(row);h->setContentsMargins(0,0,0,0);h->setSpacing(S(4));h->addWidget(fix);h->addWidget(roi,1);detParams_->addRow("ROI",row);}
             connect(roi,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this,i,roi](int index){
                 if(index<0||i>=windows_[active_].detections.size())return;
                 auto&f=windows_[active_].detections[i];
@@ -1692,6 +2412,15 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 detParams_->addRow(align);
                 connect(align,&QCheckBox::toggled,this,[this,i](bool v){if(i<windows_[active_].detections.size())windows_[active_].detections[i].roiAlignment=v;});
             }
+            // Fix ROI: keeps the ROI choice and the box on the image where they are,
+            // so a slip of the mouse cannot move them. Saved with the project.
+            roi->setEnabled(!d[i].roiLocked);
+            connect(fix,&QToolButton::toggled,this,[this,i,roi,fix](bool v){
+                if(i>=windows_[active_].detections.size())return;auto&f=windows_[active_].detections[i];f.roiLocked=v;roi->setEnabled(!v);
+                fix->setIcon(roiFixIcon(v));fix->setToolTip(v?"ROI fixed - it stays where it is. Click to release it.":"Fix ROI - keep this ROI and its box where they are.");
+                if(auto*it=detAdded_->item(i)){QSignalBlocker b(detAdded_);it->setText(detectionDisplayName(f));}
+                if(detStatus_)detStatus_->setText(v?"ROI fixed: it stays where it is. Click the ROI icon again to release it.":"ROI released: drag the box to move it.");
+                refreshDetectionPreview();});
             if(d[i].name=="Line Existence") {
                 auto addCombo=[&](const QString&label,const QStringList&items,int field){auto*w=new QComboBox;w->addItems(items);auto &a=windows_[active_].detections[i].line;w->setCurrentIndex(field==0?a.direction:a.polarity);detParams_->addRow(label,w);connect(w,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this,i,field](int v){auto &a=windows_[active_].detections[i].line;if(field==0)a.direction=v;else a.polarity=v;refreshDetectionPreview();});};
                 addCombo("Search Direction",{"Left → Right","Right → Left","Top → Bottom","Bottom → Top"},0);
@@ -1988,6 +2717,16 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
     }
     // What the OCR Tool says about a reading: the verdict, the time, and -- when
     // it did not pass -- the engine's explanation of why.
+    // The line under the image on the Detection page: what was read, the
+    // verdict when there is one, the time. Details are on hover.
+    static QString ocrResultLine(const sv_ocr_tool::Output&r){
+        const QString text=r.reading.trimmed().toHtmlEscaped();QString head,color="#33475b";
+        if(!r.ran){head="Not read: "+r.summary.section(" - ",0,0).remove("OCR Tool: ").toHtmlEscaped();color="#c0392b";}
+        else if(!r.verdict)head=text.isEmpty()?QString("Nothing read in the box"):QString("Read <b>\"%1\"</b>").arg(text);
+        else{head=QString("<b>%1</b> &nbsp;\"%2\"").arg(r.pass?"OK":"NG",text);color=r.pass?"#1e8e3e":"#c0392b";}
+        return QString("<span style='color:%1;font-size:11pt'>%2</span> <span style='color:#8a96a3'>&nbsp;·&nbsp; %3 ms &nbsp;·&nbsp; &#9432; hover for details</span>")
+            .arg(color,head).arg(r.ms,0,'f',0);
+    }
     static QString ocrMessage(const sv_ocr_tool::Output&r){
         QString s=r.ran?QString("%1  |  %2 ms").arg(r.summary).arg(r.ms,0,'f',0):r.summary;
         if(!r.pass&&!r.detail.isEmpty())s+="\n"+r.detail;
@@ -2015,7 +2754,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         QCheckBox*train=nullptr;
         {auto*row=new QWidget;auto*h=new QHBoxLayout(row);h->setContentsMargins(0,0,0,0);
          h->addWidget(wrappedCheck(train,"Train model (show the Teach tab)",f.extraParams.value(sv_ocr_tool::kTrainModelSlot)!=0,
-            "Teach this part's characters into a font library, from the current image. Change the image on the Import page (Browse Folder, Previous / Next)."),1);
+            "Teach this part's characters into a font library, from the current image. Change the image on the Import page (Browse Image or Previous / Next)."),1);
          auto*guide=btn("i");guide->setFixedWidth(S(32));guide->setToolTip("How to set up the OCR Tool");
          guide->setStyleSheet("QPushButton{background:#0868dc;color:white;font-weight:bold;border-radius:4px;}");
          connect(guide,&QPushButton::clicked,this,[this]{showOcrHelp();});h->addWidget(guide,0,Qt::AlignTop);
@@ -2027,9 +2766,9 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         auto showTeach=[tabs,teach](bool on){const int at=tabs->indexOf(teach);if(on&&at<0)tabs->addTab(teach,"Teach");else if(!on&&at>=0)tabs->removeTab(at);};
         showTeach(train->isChecked());
         if(train->isChecked()&&memory.teachTabOpen)tabs->setCurrentWidget(teach);
-        ocrTeachActive_=tabs->currentWidget()==teach;
+        ocrTeachActive_=tabs->currentWidget()==teach;if(ocrTeach_.nav)ocrTeach_.nav->setVisible(ocrTeachActive_);
         connect(tabs,&QTabWidget::currentChanged,this,[this,tabs,teach,id]{
-            const bool now=tabs->currentWidget()==teach;if(now==ocrTeachActive_)return;
+            const bool now=tabs->currentWidget()==teach;if(ocrTeach_.nav)ocrTeach_.nav->setVisible(now);if(now==ocrTeachActive_)return;
             ocrTeachActive_=now;ocrTeachMemory_[id].teachTabOpen=now;if(now)updateOcrTeachSource();detLineTimer_->start();});
         connect(train,&QCheckBox::toggled,this,[this,i,showTeach,tabs,teach](bool on){
             if(i>=windows_[active_].detections.size())return;
@@ -2280,8 +3019,8 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         if(!ocrTeach_.source)return;
         const QString name=QFileInfo(blockImagePath(active_)).fileName();
         ocrTeach_.source->setText(folderIndex_>=0&&!folderFiles_.isEmpty()
-            ?QString("Teaching from <b>%1</b> (%2 / %3). Change the image on the Import page (Browse Folder, Previous / Next); keep the box where it is.").arg(name.toHtmlEscaped()).arg(folderIndex_+1).arg(folderFiles_.size())
-            :QString("Teaching from <b>%1</b>. Change the image on the Import page (Browse Folder, Previous / Next); keep the box where it is.").arg(name.toHtmlEscaped()));
+            ?QString("Teaching from <b>%1</b> (%2 / %3). Change the image on the Import page (Browse Image or Previous / Next); keep the box where it is.").arg(name.toHtmlEscaped()).arg(folderIndex_+1).arg(folderFiles_.size())
+            :QString("Teaching from <b>%1</b>. Change the image on the Import page (Browse Image or Previous / Next); keep the box where it is.").arg(name.toHtmlEscaped()));
     }
     QWidget* buildOcrTeachTab(int i){
         auto&t=ocrTeach_;t=OcrTeachUi();t.featureIndex=i;
@@ -2291,10 +3030,17 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         if(memory.session.isEmpty())memory.session=QDate::currentDate().toString(Qt::ISODate);
         auto*w=new QWidget;auto*v=new QVBoxLayout(w);v->setContentsMargins(0,S(6),0,0);v->setSpacing(S(6));
         // Step bar: one page at a time instead of five stacked sections.
-        auto*bar=new QHBoxLayout;bar->setSpacing(S(2));v->addLayout(bar);
-        const QStringList stepNames={"Cut","Check","Store","Library","Calibrate"};
+        auto*bar=new QHBoxLayout;bar->setSpacing(S(4));v->addLayout(bar);
+        const QStringList stepNames={"Cut","Check","Store","Library"};
         for(int k=0;k<stepNames.size();++k){auto*b=new QPushButton(QString("%1 %2").arg(k+1).arg(stepNames[k]));b->setCheckable(true);
-            b->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);b->setMinimumHeight(S(28));bar->addWidget(b);t.stepButtons<<b;}
+            b->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);b->setMinimumHeight(S(30));b->setCursor(Qt::PointingHandCursor);
+            b->setStyleSheet(QString("QPushButton{border:1px solid #c5ccd6;border-radius:%1px;background:#f4f6f9;color:#45505e;padding:0 %2px;}"
+                "QPushButton[done=\"true\"]{background:#e3f4e6;border-color:#9fd3aa;color:#14632b;}"
+                "QPushButton:checked{background:#0868dc;border:2px solid #0550aa;color:white;font-weight:bold;}"
+                "QPushButton:hover:!checked{border-color:#0868dc;}"
+                "QPushButton:disabled{color:#a7afba;background:#f4f6f9;}").arg(S(14)).arg(S(2)));
+            bar->addWidget(b);t.stepButtons<<b;
+            b->setToolTip(QString("Step %1 of %2: %3").arg(k+1).arg(stepNames.size()).arg(stepNames[k]));}
         // One status banner: the thing to do next, or what is in the way.
         t.banner=new QLabel;t.banner->setWordWrap(true);t.banner->setMargin(S(6));t.banner->setTextFormat(Qt::PlainText);v->addWidget(t.banner);
         t.steps=new QStackedWidget;v->addWidget(t.steps);
@@ -2367,25 +3113,21 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         t.glyphs=new QListWidget;t.glyphs->setViewMode(QListView::IconMode);t.glyphs->setIconSize(QSize(S(48),S(48)));t.glyphs->setResizeMode(QListView::Adjust);
         t.glyphs->setMinimumHeight(S(130));t.glyphs->setToolTip("Every taught crop. Select one and press Remove to take it out of the library.");d->addWidget(t.glyphs);
         auto*removeGlyph=btn("Remove selected crop");d->addWidget(removeGlyph);
-        // 5. Calibrate
-        auto*e=page();
-        auto*calRow=new QHBoxLayout;e->addLayout(calRow);
-        calRow->addWidget(wrapped("Measures the limits from the placements you stored, then tests them with damaged copies.","#707070"),1);
-        auto*calInfo=new QToolButton;calInfo->setText("ⓘ");calInfo->setAutoRaise(true);calRow->addWidget(calInfo,0,Qt::AlignTop);
-        connect(calInfo,&QToolButton::clicked,this,[this]{QMessageBox::information(this,"Calibrate",
-            "Calibration measures the limits from the placements you taught and then tries to break them: your frames are replayed, and damaged copies are pushed through the same path. "
-            "If a damaged part would have PASSED, the calibration is rejected.\n\nEXPERIMENT mode calibrates below the minimum number of placements (Settings → Judge). "
-            "Its results are labelled EXPERIMENT and are never a production verdict.");});
-        auto*calibrate=btn("Calibrate",true);auto*experiment=btn("Calibrate in EXPERIMENT mode");e->addWidget(calibrate);e->addWidget(experiment);
-        t.calibrateResult=wrapped("","#b35c00");t.calibrateResult->hide();e->addWidget(t.calibrateResult);e->addStretch();
+        // Limits are calibrated by themselves after every Store (no separate step).
+        t.calibrateResult=wrapped("","#707070");t.calibrateResult->hide();d->addWidget(t.calibrateResult);
         // Back / Next
-        auto*nav=new QHBoxLayout;v->addLayout(nav);
-        t.back=btn("◀ Back");t.next=btn("Next ▶",true);nav->addWidget(t.back);nav->addStretch();nav->addWidget(t.next);
+        // Pinned under the parameter column (not inside the scroll), so they are always on screen.
+        auto*navBox=new QWidget(detParamFooter_?detParamFooter_:w);auto*nav=new QHBoxLayout(navBox);nav->setContentsMargins(0,0,0,0);
+        if(detParamFooter_)detParamFooter_->layout()->addWidget(navBox);else v->addWidget(navBox);
+        t.back=btn("◀ Back");t.next=btn("Next ▶",true);t.stepOf=new QLabel;t.stepOf->setStyleSheet("color:#707070;");t.stepOf->setAlignment(Qt::AlignCenter);t.stepOf->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+        nav->addWidget(t.back);nav->addWidget(t.stepOf,1);nav->addWidget(t.next);
+        t.nav=navBox;navBox->setVisible(ocrTeachActive_);
+        connect(w,&QObject::destroyed,navBox,&QObject::deleteLater);
         auto go=[this,id](int k){auto&tt=ocrTeach_;if(!tt.steps)return;k=qBound(0,k,tt.steps->count()-1);
             tt.steps->setCurrentIndex(k);ocrTeachMemory_[id].step=k;ocrTeachSync();};
         for(int k=0;k<t.stepButtons.size();++k)connect(t.stepButtons[k],&QPushButton::clicked,this,[go,k]{go(k);});
         connect(t.back,&QPushButton::clicked,this,[this,go]{go(ocrTeach_.steps->currentIndex()-1);});
-        connect(t.next,&QPushButton::clicked,this,[this,go]{go(ocrTeach_.steps->currentIndex()+1);});
+        connect(t.next,&QPushButton::clicked,this,[this,go]{const int k=ocrTeach_.steps->currentIndex();go(k>=ocrTeach_.steps->count()-1?0:k+1);});
         t.steps->setCurrentIndex(qBound(0,memory.step,t.steps->count()-1));
         // The teach logic sets its messages in many places; follow them here.
         auto*sync=new QTimer(w);sync->setInterval(300);connect(sync,&QTimer::timeout,this,[this]{ocrTeachSync();});sync->start();
@@ -2405,8 +3147,6 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         connect(draw,&QPushButton::clicked,this,[this]{ocrDrawBoxes();});
         connect(t.autoCut,&QPushButton::clicked,this,[this,id]{auto&m=ocrTeachMemory_[id];m.manualBoxes.clear();m.manualPatch=QSize();updateOcrManualLine();ocrTeachCut();});
         connect(t.store,&QPushButton::clicked,this,[this]{ocrTeachStore();});
-        connect(calibrate,&QPushButton::clicked,this,[this]{ocrTeachCalibrate(false);});
-        connect(experiment,&QPushButton::clicked,this,[this]{ocrTeachCalibrate(true);});
         connect(removeGlyph,&QPushButton::clicked,this,[this]{
             auto*item=ocrTeach_.glyphs->currentItem();if(!item){ocrTeach_.storeResult->setText("Select a crop in the font library first.");return;}
             QString error;const auto r=ocrTeacher_->remove(ocrTeach_.library->text().trimmed(),item->data(Qt::UserRole).toInt(),&error);
@@ -2438,28 +3178,32 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
             break;
         case 2:
             if(!pending(t.storeWhy).isEmpty()){tone=Warn;msg=pending(t.storeWhy);}
-            else if(stored){tone=Good;msg="Stored. Take the part out, put it back, and teach again for the next placement - or go on to Library / Calibrate.";}
+            else if(stored){tone=Good;msg="Stored. Take the part out, put it back, and teach again for the next placement - or press Next to see the library.";}
             else msg="Check the font library folder, then press Store.";
             break;
-        case 3:
-            if(!pending(t.censusWarn).isEmpty()){tone=Warn;msg=pending(t.censusWarn);}
-            else msg="Everything taught for this part. Select a crop and Remove it if it is wrong.";
-            break;
         default:
-            msg="Calibrate once you have stored enough placements (Settings → Judge → Minimum placements).";
+            if(!pending(t.censusWarn).isEmpty()){tone=Warn;msg=pending(t.censusWarn);}
+            else msg="Everything taught for this part. Select a crop and Remove it if it is wrong. Press Next to teach another placement.";
+            break;
         }
         static const char* styles[]={"background:#e6f0fb;color:#0b3d75;border-radius:4px;","background:#fff1dc;color:#8a4500;border-radius:4px;","background:#e3f4e6;color:#14632b;border-radius:4px;"};
         const QString prefix=tone==Warn?QString("⚠ "):tone==Good?QString("✓ "):QString();
         if(t.banner->text()!=prefix+msg)t.banner->setText(prefix+msg);
         if(t.banner->styleSheet()!=styles[tone])t.banner->setStyleSheet(styles[tone]);
-        const QVector<bool> done={cutDone,checked,stored,false,false};
-        const QStringList names={"Cut","Check","Store","Library","Calibrate"};
+        const QVector<bool> done={cutDone,checked,stored,false};
+        const QStringList names={"Cut","Check","Store","Library"};
         for(int k=0;k<t.stepButtons.size();++k){auto*b=t.stepButtons[k];
             const QString text=QString("%1 %2").arg(done.value(k)?QString("✓"):QString::number(k+1)).arg(names.value(k));
             if(b->text()!=text)b->setText(text);b->setChecked(k==step);
-            b->setEnabled(k==0||k>=3||!t.preview.isEmpty());}   // Check / Store need a cut; Library / Calibrate never do
+            if(b->property("done").toBool()!=done.value(k)){b->setProperty("done",done.value(k));b->style()->unpolish(b);b->style()->polish(b);}
+            b->setEnabled(k==0||k>=3||!t.preview.isEmpty());}   // Check / Store need a cut; Library never does
+        const int last=t.steps->count()-1;
         t.back->setEnabled(step>0);
-        t.next->setEnabled(step<t.steps->count()-1&&(step==0?!t.preview.isEmpty():step==1?checked:true));
+        // On the last step Next starts the next placement (back to Cut) instead of going grey.
+        const QString nextText=step==last?QString("↻ Teach again"):QString("Next ▶");if(t.next->text()!=nextText){t.next->setText(nextText);
+            t.next->setToolTip(step==last?QString("Teach the next placement: take the part out, put it back, and start again at Cut."):QString());}
+        t.next->setEnabled(step==last||(step==0?!t.preview.isEmpty():step==1?checked:true));
+        if(t.stepOf)t.stepOf->setText(QString("Step %1 of %2 · %3").arg(step+1).arg(last+1).arg(names.value(step)));
     }
     void ocrTeachCut(){
         auto&t=ocrTeach_;const int i=t.featureIndex;if(!t.expected||i<0||i>=windows_[active_].detections.size())return;
@@ -2614,6 +3358,9 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         // Move the counter on, so the next thing done is to re-present the part.
         t.placement->setText(sv_ocr_tool::nextPresentationId(t.placement->text()));
         t.confirmed.clear();renderOcrCells();refreshOcrStorable();
+        // Calibrate is no longer a step: the limits are re-measured after every Store.
+        if(res.value("stored").toInt()>0){QApplication::setOverrideCursor(Qt::WaitCursor);ocrTeachCalibrate(false);QApplication::restoreOverrideCursor();
+            if(t.calibrateResult&&!t.calibrateResult->text().isEmpty())t.storeResult->setText(t.storeResult->text()+"\n"+t.calibrateResult->text());}
     }
     void ocrTeachCalibrate(bool experiment){
         auto&t=ocrTeach_;const int i=t.featureIndex;if(i<0||i>=windows_[active_].detections.size())return;
@@ -2624,7 +3371,9 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         if(!error.isEmpty())lines<<error;
         else if(r.value("calibrated").toBool()){lines<<QString("%1Calibrated from %2 placement(s).").arg(experiment?"EXPERIMENT: ":"").arg(r.value("presentations").toInt());
             if(!r.value("limits").toString().isEmpty())lines<<r.value("limits").toString();}
-        else lines<<r.value("why").toString("Not calibrated.");
+        else{const int have=r.value("presentations").toInt();
+            lines<<(have>0&&have<minimum?QString("Limits: %1 of %2 placements taught - the pass/fail limits are set by themselves once %2 are stored.").arg(have).arg(minimum)
+                                       :r.value("why").toString("Limits not set yet."));}
         QStringList missing;for(const auto&x:r.value("withoutClassReference").toArray())missing<<x.toString();
         if(!missing.isEmpty())lines<<QString("%1 character(s) can be judged on their own. These %2 cannot, because each has measured crops from only one placement: %3. Inspected alone they are REFUSED, not passed. Teach each of them again after taking the part out of the fixture and putting it back.")
             .arg(r.value("classReferences").toInt()).arg(missing.size()).arg(missing.join(" "));
@@ -2661,6 +3410,26 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 .arg(g.value("position").toInt()+1).arg(g.value("rowText").toString()).arg(g.value("fromFailure").toBool()?"  (taught from a REJECTED frame)":""));
             t.glyphs->addItem(item);}
     }
+    QLineEdit* featureScaleEdit_{};
+    int scaleEditorFeatureId_=-1;
+
+    DetectionFeature* selectedScaleFeature(){
+        const int row=detAdded_?detAdded_->currentRow():-1;
+        auto& features=windows_[active_].detections;
+        return row>=0&&row<features.size()&&!isCalibration(features[row])?&features[row]:nullptr;
+    }
+
+    void syncFeatureScaleEditor(){
+        if(!featureScaleEdit_)return;
+        const auto* feature=selectedScaleFeature();
+        const int id=feature?feature->instanceId:-1;
+        if(id==scaleEditorFeatureId_&&featureScaleEdit_->hasFocus())return;
+        scaleEditorFeatureId_=id;
+        featureScaleEdit_->setEnabled(feature!=nullptr);
+        const double scale=feature?featureScale(*feature,calibrationScale(windows_[active_])):0.0;
+        featureScaleEdit_->setText(scale>0?QString::number(scale,'g',15):QString());
+    }
+
     void populateMeasurementRows(const std::vector<vision_measure::Entry>& values){
         if(!measurementTable_)return;
         const QSignalBlocker blocker(measurementTable_);
@@ -2669,11 +3438,13 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         const bool valid=selected>=0 && selected<windows_[active_].detections.size();
         const auto* enabled=valid?&windows_[active_].detections[selected].visibleMeasurements:nullptr;
         const bool thread = valid && windows_[active_].detections[selected].name == "Thread Points";
-        for (int column : {3, 4}) measurementTable_->setColumnHidden(column, !thread);
+        for (int column : {4, 5}) measurementTable_->setColumnHidden(column, !thread);
         measurementTable_->setSelectionMode(thread ? QAbstractItemView::SingleSelection
                                                    : QAbstractItemView::NoSelection);
         measurementTable_->setEditTriggers(thread ? QAbstractItemView::DoubleClicked
                                                   : QAbstractItemView::NoEditTriggers);
+        const double legacyScale=calibrationScale(windows_[active_]);
+        const double scale=valid?featureScale(windows_[active_].detections[selected],legacyScale):legacyScale;
         for(int i=0;i<int(values.size());++i){
             const auto &v=values[i];QString id=QString::fromStdString(v.id);
             auto* check=new QTableWidgetItem;
@@ -2683,7 +3454,12 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
             measurementTable_->setItem(i,0,check);
             auto* label=new QTableWidgetItem(QString::fromStdString(v.label));
             label->setToolTip(QString::fromStdString(v.label));measurementTable_->setItem(i,1,label);
-            auto* value=new QTableWidgetItem(measurementText(v.value,QString::fromStdString(v.label),calibrationScale(windows_[active_])));
+            auto* value=new QTableWidgetItem(measurementText(v.value,label->text(),0));
+            auto* converted=new QTableWidgetItem(physicalMeasurementText(v.value,pixelPower(label->text()),scale));
+            converted->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
+            converted->setFlags(Qt::ItemIsEnabled);
+            measurementTable_->setItem(i,3,converted);
+            if(std::isfinite(v.value)&&pixelPower(label->text()))value->setData(Qt::UserRole,v.value);
             value->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
             measurementTable_->setItem(i,2,value);
             label->setFlags(Qt::ItemIsEnabled);
@@ -2692,8 +3468,8 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 const auto& feature = windows_[active_].detections[selected];
                 const bool pass = threadMeasurementPass(feature, v);
                 if (!pass) value->setForeground(QBrush(QColor("#c02020")));
-                for (int column : {3, 4}) {
-                    const QString key = id + (column == 3 ? "_min" : "_max");
+                for (int column : {4, 5}) {
+                    const QString key = id + (column == 4 ? "_min" : "_max");
                     const auto bound = feature.threadLimits.value(key);
                     auto* cell = new QTableWidgetItem(bound.isDouble()
                         ? QString::number(bound.toDouble(), 'g', 15) : QString());
@@ -2712,13 +3488,24 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         int i=detAdded_?detAdded_->currentRow():-1;
         const bool haveFeature=i>=0&&i<windows_[active_].detections.size();
         const auto&fixtureTicked=windows_[active_].fixture.visibleInfo;
+        const double legacyScale=calibrationScale(windows_[active_]);
+        const double scale=haveFeature?featureScale(windows_[active_].detections[i],legacyScale):legacyScale;
+        const QSignalBlocker guard(measurementTable_);
         for(int k=0;k<measurementTable_->rowCount();++k){
             auto* a=measurementTable_->item(k,0);auto* b=measurementTable_->item(k,2);
             if(!a||!b)continue;
             const QString id=a->data(Qt::UserRole).toString();
             const bool on=id.startsWith("fixture_")?fixtureTicked.contains(id)
                           :haveFeature&&windows_[active_].detections[i].visibleMeasurements.contains(id);
-            b->setForeground(on?QBrush(QColor("#087e54")):QBrush(QColor("#8693a5")));
+            const auto raw=b->data(Qt::UserRole);
+            auto* label=measurementTable_->item(k,1);
+            const QBrush color(on?QColor("#087e54"):QColor("#8693a5"));
+            if(auto* converted=measurementTable_->item(k,3)){
+                if(raw.isValid()&&label)
+                    converted->setText(physicalMeasurementText(raw.toDouble(),pixelPower(label->text()),scale));
+                converted->setForeground(color);
+            }
+            b->setForeground(color);
         }
     }
 
@@ -2787,7 +3574,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         // Heading spans the whole row so it is never cut off by the narrow column.
         auto*head=new QTableWidgetItem("FIXTURE (part pose)");head->setFlags(Qt::ItemIsEnabled);QFont f=head->font();f.setBold(true);head->setFont(f);
         head->setToolTip("Tick a row to report it for every image in Run Mode.");
-        measurementTable_->setItem(r,0,head);measurementTable_->setSpan(r,0,1,3);++r;
+        measurementTable_->setItem(r,0,head);measurementTable_->setSpan(r,0,1,6);++r;
         for(const auto&row:rows){
             auto*check=new QTableWidgetItem;check->setFlags(Qt::ItemIsEnabled|Qt::ItemIsUserCheckable);check->setData(Qt::UserRole,row.id);
             check->setCheckState(fx.visibleInfo.contains(row.id)?Qt::Checked:Qt::Unchecked);check->setToolTip("Tick to report this for every image in Run Mode");
@@ -2799,23 +3586,105 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         updateMeasurementRows();
     }
     void refreshDetectionPreview(bool teachGray=false){
+        syncFeatureScaleEditor();
         if(dlLoading_){detLineTimer_->start();return;}   // a model is loading; preview again afterwards
+        if(detLineResult_)detLineResult_->setToolTip(QString());   // a feature sets its own
         refreshDetectionPreviewBody(teachGray);
         appendFixtureRows();
+        applyDetectionLock();
+    }
+    // The selected feature's "Fix ROI": every box and shape it put on the image
+    // stays put; trying to drag one says why.
+    void applyDetectionLock(){
+        if(!detLineView_||!detAdded_)return;const int i=detAdded_->currentRow();const auto&d=windows_[active_].detections;
+        if(i<0||i>=d.size()||!d[i].roiLocked)return;
+        for(auto*item:detLineView_->scene()->items()){
+            if(auto*r=dynamic_cast<ROIItem*>(item)){r->locked=true;r->lockedPoke=[this]{lockedRoiPoke();};r->update();}
+            else if(item->flags()&QGraphicsItem::ItemIsMovable){item->setFlag(QGraphicsItem::ItemIsMovable,false);item->setAcceptedMouseButtons(Qt::NoButton);}
+        }
+    }
+    // Info panel icons: 0 minimize (fold to the edge), 1 maximize, 2 show again,
+    // 3 restore.
+    static QIcon panelIcon(int kind){
+        const int n=32;QPixmap pm(n,n);pm.fill(Qt::transparent);QPainter p(&pm);p.setRenderHint(QPainter::Antialiasing);
+        const QColor c("#33475b");p.setPen(QPen(c,3,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p.setBrush(Qt::NoBrush);
+        auto chevrons=[&](bool right){for(int k=0;k<2;++k){const double x=right?9+k*9:23-k*9;const double d=right?6:-6;
+            QPainterPath a;a.moveTo(x,8);a.lineTo(x+d,16);a.lineTo(x,24);p.drawPath(a);}};
+        if(kind==0)chevrons(true);
+        else if(kind==2)chevrons(false);
+        else if(kind==1){p.drawRect(QRectF(6,6,20,20));p.setPen(QPen(c,5));p.drawLine(QPointF(7,8),QPointF(25,8));}
+        else{p.drawRect(QRectF(5,11,15,15));p.drawPolyline(QPolygonF({QPointF(11,11),QPointF(11,5),QPointF(27,5),QPointF(27,20),QPointF(20,20)}));}
+        return QIcon(pm);}
+    // The "Fix ROI" icon: an ROI square with a tick. Grey = free, green = fixed.
+    static QIcon roiFixIcon(bool on){
+        const int n=48;QPixmap pm(n,n);pm.fill(Qt::transparent);QPainter p(&pm);p.setRenderHint(QPainter::Antialiasing);
+        const QColor c=on?QColor("#1e9e4a"):QColor("#7a8794");
+        p.setPen(QPen(c,4,on?Qt::SolidLine:Qt::DashLine));p.setBrush(on?QColor(30,158,74,45):QColor(Qt::transparent));p.drawRoundedRect(QRectF(5,5,n-10,n-10),4,4);
+        for(QPointF q:{QPointF(5,5),QPointF(n-5,5),QPointF(5,n-5),QPointF(n-5,n-5)}){p.setPen(Qt::NoPen);p.setBrush(c);p.drawRect(QRectF(q.x()-4,q.y()-4,8,8));}
+        QPainterPath tick;tick.moveTo(14,25);tick.lineTo(21,33);tick.lineTo(35,16);p.setBrush(Qt::NoBrush);p.setPen(QPen(c,5,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p.drawPath(tick);
+        return QIcon(pm);}
+    void lockedRoiPoke(){
+        const QString msg="This ROI is fixed. Click the ROI icon next to ROI (feature parameters) to release it.";
+        if(detStatus_)detStatus_->setText(msg);QToolTip::showText(QCursor::pos(),msg);
+    }
+    // After "+ Add Selected Feature" with several ROIs: which ROI should the
+    // feature look in? Each ROI is shown as a picture. -1 = cancelled.
+    int chooseRoiForFeature(const QString&feature,int current){
+        const auto&rois=windows_[active_].rois;
+        QDialog dlg(this);dlg.setWindowTitle("Select the ROI");auto*v=new QVBoxLayout(&dlg);
+        auto*head=new QLabel(QString("<b>Select the ROI</b> that <b>%1</b> should look in:").arg(feature.toHtmlEscaped()));head->setWordWrap(true);v->addWidget(head);
+        auto*list=new QListWidget;list->setViewMode(QListView::IconMode);list->setIconSize(QSize(S(170),S(130)));list->setResizeMode(QListView::Adjust);
+        list->setMovement(QListView::Static);list->setSpacing(S(8));list->setMinimumSize(S(620),S(330));v->addWidget(list,1);
+        for(const auto&r:rois){auto*it=new QListWidgetItem(QString("ROI %1").arg(r.id));
+            if(!original_.empty()){const cv::Mat crop=roiImage(original_,r);if(!crop.empty())it->setIcon(QPixmap::fromImage(qimage(crop)).scaled(S(170),S(130),Qt::KeepAspectRatio,Qt::SmoothTransformation));}
+            list->addItem(it);}
+        list->setCurrentRow(qBound(0,current,rois.size()-1));
+        v->addWidget(new QLabel("You can change it later in the feature's parameters."));
+        QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);v->addWidget(&buttons);
+        connect(&buttons,&QDialogButtonBox::accepted,&dlg,&QDialog::accept);connect(&buttons,&QDialogButtonBox::rejected,&dlg,&QDialog::reject);
+        connect(list,&QListWidget::itemDoubleClicked,&dlg,&QDialog::accept);
+        return dlg.exec()==QDialog::Accepted?list->currentRow():-1;
+    }
+    // The selected feature in its own big window: its parameters (for the OCR
+    // Tool: Settings and Teach) beside the image and the info table, with
+    // "Back to Detection". The page's own widgets move into the window and back,
+    // so everything works there exactly as on the page.
+    void openToolWindow(){
+        if(toolWindowOpen_||!detParamBox_||!detRightPanel_||!detAdded_)return;
+        const int i=detAdded_->currentRow();const auto&d=windows_[active_].detections;if(i<0||i>=d.size())return;
+        toolWindowOpen_=true;
+        const QList<int> bodySizes=detBody_->sizes();const int rightAt=detBody_->indexOf(detRightPanel_);const int paramAt=detMiddleLayout_->indexOf(detParamBox_);
+        QDialog dlg(this);dlg.setWindowTitle(detectionDisplayName(d[i])+"  -  "+windows_[active_].name);
+        auto*v=new QVBoxLayout(&dlg);auto*top=new QHBoxLayout;v->addLayout(top);
+        auto*back=btn(QString::fromUtf8("\u2190  Back to Detection"),true);back->setToolTip("Close this window and return to the Detection page (Esc)");top->addWidget(back);
+        auto*title=new QLabel(QString("<b>%1</b> &nbsp;·&nbsp; %2").arg(detectionDisplayName(d[i]).toHtmlEscaped(),windows_[active_].name.toHtmlEscaped()));
+        title->setStyleSheet("font-size:13pt;");top->addSpacing(S(12));top->addWidget(title,1);
+        auto*split=new QSplitter(Qt::Horizontal);split->setChildrenCollapsible(false);v->addWidget(split,1);
+        split->addWidget(detParamBox_);split->addWidget(detRightPanel_);detParamBox_->show();detRightPanel_->show();
+        split->setStretchFactor(0,0);split->setStretchFactor(1,1);split->setSizes({S(480),S(1100)});
+        connect(back,&QPushButton::clicked,&dlg,&QDialog::accept);
+        const QRect screen=QGuiApplication::primaryScreen()?QGuiApplication::primaryScreen()->availableGeometry():QRect(0,0,1600,900);
+        dlg.resize(int(screen.width()*0.94),int(screen.height()*0.9));
+        QTimer::singleShot(200,&dlg,[this,split]{const int w=split->width();split->setSizes({std::max(S(440),w*36/100),std::max(S(500),w*64/100)});if(detLineView_)detLineView_->fitImage();});
+        dlg.exec();
+        detMiddleLayout_->insertWidget(paramAt<0?detMiddleLayout_->count():paramAt,detParamBox_,4);
+        detBody_->insertWidget(rightAt<0?detBody_->count():rightAt,detRightPanel_);detBody_->setSizes(bodySizes);
+        toolWindowOpen_=false;
+        QTimer::singleShot(0,this,[this]{if(detLineView_)detLineView_->fitImage();});
     }
     void refreshDetectionPreviewBody(bool teachGray){
         if(!detLineView_)return;if(original_.empty()){detLineView_->showImage(cv::Mat());if(detStatus_)detStatus_->setText("Assigned image source is missing");if(measurementTable_)measurementTable_->setRowCount(0);return;}
         if(measurementTable_){
             measurementTable_->clearSpans();
             measurementTable_->setRowCount(0);
-            measurementTable_->hideColumn(3);
             measurementTable_->hideColumn(4);
+            measurementTable_->hideColumn(5);
             measurementTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
             measurementTable_->setSelectionMode(QAbstractItemView::NoSelection);
         }
         int selected=detAdded_->currentRow();auto&features=windows_[active_].detections;
         if(selected>=0&&selected<features.size()&&isCalibration(features[selected])){
-            double k=calibrationScale(windows_[active_]);detLineView_->showImage(original_,true);detLineResult_->setVisible(true);
+            double k=calibrationScale(windows_[active_]);detLineView_->setFitRegion();detLineView_->showImage(original_,true);detLineResult_->setVisible(true);
             QString info=k>0?QString("Calibration active: 1 px = %1 mm").arg(k,0,'g',12):"Calibration inactive: enter positive reference lengths and enable the feature";
             detLineResult_->setText(info);detStatus_->setText(info);return;
         }
@@ -2825,15 +3694,34 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 if(windows_[active_].rois[k].id==features[selected].roiId){roiIndex=k;break;}
         } else roiIndex=detRoi_->currentIndex();
         if(roiIndex<0||roiIndex>=windows_[active_].rois.size()){
+            detLineView_->setFitRegion();
             detLineView_->showImage(original_,true);
             detLineResult_->clear();
             detStatus_->setText(windows_[active_].rois.isEmpty()?"No ROI configured. Add an ROI on the ROI Selection page.":"Select a valid ROI for this detection feature.");
             return;
         }
-        cv::Mat region=roiImage(original_,windows_[active_].rois[roiIndex]);
-        if(region.empty()){detLineView_->showImage(cv::Mat());detStatus_->setText("ROI outside image");return;}
+        const auto& roi=windows_[active_].rois[roiIndex];
+        const cv::Rect crop=roiCropBox(roi,original_.size());
+        if(crop.empty()){detLineView_->showImage(cv::Mat());detStatus_->setText("ROI outside image");return;}
+        const cv::Mat mask=roiMask(original_.size(),roi);
+        const cv::Rect visible=cv::boundingRect(mask(crop));
+        cv::Mat region=cv::Mat::zeros(crop.size(),original_.type());
+        original_(crop).copyTo(region,mask(crop));
+        const QRectF roiBounds(visible.x,visible.y,visible.width,visible.height);
         cv::Mat out;std::string err;
-        if(!run_pipeline(region,windows_[active_].steps,out,err)){detStatus_->setText("Preprocessing failed: "+QString::fromStdString(err));detLineView_->showImage(region,true);return;}
+        const auto& steps=windows_[active_].steps;
+        if(!run_pipeline(region,steps,out,err)){
+            detStatus_->setText("Preprocessing failed: "+QString::fromStdString(err));
+            detLineView_->setFitRegion(roiBounds);
+            detLineView_->showImage(region,true);
+            return;
+        }
+        const bool sameFrame=out.size()==region.size()&&std::none_of(steps.begin(),steps.end(),[](const sv_preprocessing_step& step){
+            return step.enabled&&(step.op==Op::Mirror||step.op==Op::Rotate||step.op==Op::CropROI||
+                                  step.op==Op::Affine||step.op==Op::Perspective);
+        });
+        // Fit visually without changing the scene coordinates used by ROI handles.
+        detLineView_->setFitRegion(sameFrame?roiBounds:QRectF());
         bool isLine=selected>=0&&selected<features.size()&&features[selected].name=="Line Existence";
         bool isCircle=selected>=0&&selected<features.size()&&features[selected].name=="Circle Existence";
         detLineView_->setVisible(true);detLineResult_->setVisible(isLine||isCircle|| (selected>=0&&selected<features.size()&&(vizcat::supported(features[selected].name)||features[selected].name=="OCR Tool"||features[selected].name=="Code Detection"||sv_deep_learning::modelOf(features[selected].name,nullptr))));
@@ -2843,16 +3731,18 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 f.ocrRect=cv::RotatedRect(cv::Point2f(out.cols/2.f,out.rows/2.f),cv::Size2f(std::max(16.f,out.cols*.5f),std::max(16.f,out.rows*.2f)),0);
             cv::Mat overlay=vizalg::bgr(out);
             if(ocrTeachActive_){
-                detLineResult_->setText("Teach: the box on the image is the row being taught. Keep it in one place and change the IMAGE on the Import page.");
-                detStatus_->setText(QString("OCR Tool #%1 - teaching from %2").arg(f.instanceId).arg(QFileInfo(blockImagePath(active_)).fileName()));
+                detLineResult_->setText(QString("Teaching from <b>%1</b>. Keep the box on one row; change the image on the Import page.").arg(QFileInfo(blockImagePath(active_)).fileName().toHtmlEscaped()));
+                detStatus_->clear();
             }else{
                 QApplication::setOverrideCursor(Qt::WaitCursor);
                 const auto r=sv_ocr_tool::run(f.instanceId,out,f.ocrRect,f.extraParams,f.textParams,f.roiAlignment,double(original_.total()),overlay,[](const cv::Point2f&p){return p;});
                 QApplication::restoreOverrideCursor();
                 // The engine's own explanation goes with the verdict: it is what says
                 // what to change (e.g. use Bypass, tighten the box).
-                detLineResult_->setText(ocrMessage(r));
-                detStatus_->setText("OCR Tool: "+r.summary);
+                // One short line under the image; the engine's full explanation
+                // (what to change, which engine ran) is its tooltip.
+                detLineResult_->setText(ocrResultLine(r));detLineResult_->setToolTip(ocrMessage(r));
+                detStatus_->clear();
                 populateMeasurementRows(ocrEntries(r));updateMeasurementRows();
             }
             detLineView_->showImage(overlay,true);
@@ -3287,12 +4177,13 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
     }
     int nextRelationshipId(const InspectWindow&){return nextRelationshipId_++;}
     static QString relKey(int id,const QString&metric){return QString::number(id)+":"+metric;}
-    struct RelNumber {double value=vision_rel::nan();QString unit;};
+    struct RelNumber {double value=vision_rel::nan();QString unit;double scale=0;};
     static RelNumber derivedNumber(const RelationshipPair&p,const QHash<QString,RelNumber>&values){
         if(!values.contains(p.sourceA)||!values.contains(p.sourceB))return {};
         auto a=values.value(p.sourceA),b=values.value(p.sourceB);RelNumber r;
         if(!std::isfinite(a.value)||!std::isfinite(b.value)||a.unit!=b.unit)return r;
         r.unit=a.unit;
+        r.scale=sharedPositiveScale(a.scale,b.scale);
         if(p.operation=="Difference")r.value=a.value-b.value;
         else if(p.operation=="Absolute difference")r.value=std::abs(a.value-b.value);
         else if(p.operation=="Sum")r.value=a.value+b.value;
@@ -3323,16 +4214,18 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
     }
     QHash<QString,RelNumber> previewRelationshipNumbers(int stop){
         QHash<QString,RelNumber> values;QHash<int,vision_rel::Geometry> cache;const auto&w=windows_[active_];
+        const double legacyScale=calibrationScale(w);
         for(int i=0;i<stop;++i){const auto&p=w.relationships[i];if(!p.active||p.enabled.isEmpty())continue;
             if(!p.operation.isEmpty()){if(p.enabled.contains("value"))values.insert(relKey(p.id,"value"),derivedNumber(p,values));continue;}
             auto*a=relationshipFeature(p.aId),*b=relationshipFeature(p.bId);if(!a||!b||!a->enabled||!b->enabled)continue;
+            const double scale=relationshipScale(*a,*b,legacyScale);
             QString error;if(!cache.contains(p.aId))cache.insert(p.aId,getRelationshipGeometry(*a,error));if(!cache.contains(p.bId))cache.insert(p.bId,getRelationshipGeometry(*b,error));
             auto ga=cache.value(p.aId),gb=cache.value(p.bId);vision_rel::contour_rel::select(ga,p.rankA);vision_rel::contour_rel::select(gb,p.rankB);vision_rel::contour_rel::order(ga,gb);if(!ga.valid||!gb.valid)continue;
-            for(const auto&e:vision_rel::catalog()){QString key=QString::fromStdString(e.id);if(QString::fromStdString(e.group)!=relationGroup(a,b)||!p.enabled.contains(key))continue;auto v=e.fn(ga,gb);if(v.valid())values.insert(relKey(p.id,key),RelNumber{v.v,QString::fromStdString(e.unit)});}
+            for(const auto&e:vision_rel::catalog()){QString key=QString::fromStdString(e.id);if(QString::fromStdString(e.group)!=relationGroup(a,b)||!p.enabled.contains(key))continue;auto v=e.fn(ga,gb);if(v.valid())values.insert(relKey(p.id,key),RelNumber{v.v,QString::fromStdString(e.unit),scale});}
         }return values;
     }
     void makeRelationships(QVBoxLayout*v){
-        auto*head=new QLabel("Geometrical Relationships — Select two detected features");head->setObjectName("PageTitle");v->addWidget(head);
+        auto*head=new QLabel("Geometrical Relationships");head->setObjectName("PageTitle");v->addWidget(head);
         auto*top=new QHBoxLayout;v->addLayout(top);
         top->addWidget(new QLabel("Current block:"));relWindow_=new QComboBox;relWindow_->setEnabled(false);top->addWidget(relWindow_);
         top->addWidget(new QLabel("Feature A:"));relA_=new QComboBox;top->addWidget(relA_,1);
@@ -3373,7 +4266,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                     lines << QString("R%1 / %2: %3 %4 — %5")
                         .arg(p.id)
                         .arg(label)
-                        .arg(measurementText(v.value, v.unit, calibrationScale(w)))
+                        .arg(measurementText(v.value, v.unit, v.scale))
                         .arg(pixelPower(v.unit) ? QString() : v.unit)
                         .arg(ok ? "OK" : "NG");
                 }
@@ -3389,16 +4282,46 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         auto*edit=btn("Edit name / derived inputs");left->addWidget(edit);connect(edit,&QPushButton::clicked,this,[this]{int k=relPairs_->currentRow();auto&w=windows_[active_];if(k<0||k>=w.relationships.size())return;auto&p=w.relationships[k];if(!p.operation.isEmpty()){editDerivedRelationship(k);return;}bool ok=false;QString n=QInputDialog::getText(this,"Relationship name","Name",QLineEdit::Normal,p.name,&ok);if(ok){p.name=n;refreshRelationshipPairs(k);}});
         auto*dup=btn("Duplicate selected");left->addWidget(dup);connect(dup,&QPushButton::clicked,this,[this]{int k=relPairs_->currentRow();auto&w=windows_[active_];if(k<0||k>=w.relationships.size())return;auto p=w.relationships[k];p.id=nextRelationshipId(w);p.name+= " copy";w.relationships.append(p);refreshRelationshipPairs(w.relationships.size()-1);});
         auto*hint=new QLabel("Select features in Detection or use A/B above. Tick measurements to enable them. Derived relationships reuse earlier enabled measurements. Untick a saved pair to disable it.");hint->setWordWrap(true);left->addWidget(hint);
-        auto*right=new QVBoxLayout;row->addLayout(right,1);
-        relImage_=new ImageView;relImage_->setMinimumHeight(S(400));right->addWidget(relImage_,3);
-        relStatus_=new QLabel("Select a pair to calculate relationships and draw overlays.");relStatus_->setWordWrap(true);right->addWidget(relStatus_);
-        auto*tableTitle=new QLabel("Available Relationship Measurements — tick to display on image");right->addWidget(tableTitle);
-        relTable_=new QTableWidget(0,6);relTable_->setHorizontalHeaderLabels({"Show / Run","Relationship","Value","Unit","Min (native unit)","Max (native unit)"});
-        relTable_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Fixed);relTable_->setColumnWidth(0,S(58));
+        auto* split=new QSplitter(Qt::Horizontal);
+        split->setChildrenCollapsible(false);
+        row->addWidget(split,1);
+        auto* previewLayout=new QVBoxLayout;
+        split->addWidget(panel(previewLayout));
+        relImage_=new ImageView;
+        addInspectionPreviewToolbar(previewLayout,relImage_,"Relationship Preview");
+        previewLayout->addWidget(relImage_,1);
+        relStatus_=new QLabel("Select a saved pair to preview its measurements.");
+        relStatus_->setWordWrap(true);
+        previewLayout->addWidget(relStatus_);
+
+        auto* tableLayout=new QVBoxLayout;
+        auto* measurementsPanel=panel(tableLayout);
+        measurementsPanel->setMinimumWidth(S(380));
+        split->addWidget(measurementsPanel);
+        auto* tableTitle=new QLabel("Relationship Measurements");
+        tableTitle->setStyleSheet("font-weight: 600;");
+        tableLayout->addWidget(tableTitle);
+        auto* tableHint=new QLabel("Tick to display and include in Run Mode. Double-click Min or Max to set a limit.");
+        tableHint->setWordWrap(true);
+        tableLayout->addWidget(tableHint);
+        relTable_=new QTableWidget(0,6);
+        relTable_->setHorizontalHeaderLabels({"Use","Relationship","Value","Unit","Min","Max"});
+        relTable_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Fixed);
+        relTable_->setColumnWidth(0,S(42));
         relTable_->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Stretch);
         relTable_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);
+        relTable_->horizontalHeader()->setSectionResizeMode(3,QHeaderView::ResizeToContents);
+        for(int column:{4,5}){
+            relTable_->setColumnWidth(column,S(65));
+            relTable_->horizontalHeaderItem(column)->setToolTip("Limit in the unit shown for this measurement.");
+        }
         relTable_->verticalHeader()->hide();relTable_->setEditTriggers(QAbstractItemView::DoubleClicked|QAbstractItemView::EditKeyPressed);
-        relTable_->setMinimumHeight(S(220));right->addWidget(relTable_,2);
+        relTable_->setMinimumHeight(S(110));
+        relTable_->setAlternatingRowColors(true);
+        tableLayout->addWidget(relTable_,1);
+        split->setStretchFactor(0,1);
+        split->setStretchFactor(1,0);
+        split->setSizes({S(900),S(510)});
         connect(relWindow_,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this](int i){if(i<0||i>=windows_.size())return;active_=i;refreshRelationshipPage();});
         connect(add,&QPushButton::clicked,this,[this]{int a=relA_->currentData().toInt(),b=relB_->currentData().toInt();
             if(a<=0||b<=0||(a==b&&geometryType(relationshipFeature(a))!="contour")){QMessageBox::information(this,"Pair","Select two different features, or two contour ranks from one Contour Existence feature.");return;}
@@ -3497,7 +4420,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
     void refreshRelationshipResults(){
         if(!relTable_||!relImage_)return;
         refreshingRel_=true;{QSignalBlocker block(relTable_);relTable_->setRowCount(0);}
-        int k=relPairs_->currentRow();if(original_.empty()){relStatus_->setText("Import an image first.");refreshingRel_=false;return;}
+        int k=relPairs_->currentRow();if(original_.empty()){relImage_->showImage(cv::Mat());relStatus_->setText("Import an image first.");refreshingRel_=false;return;}
         cv::Mat overlay;if(original_.channels()==1)cv::cvtColor(original_,overlay,cv::COLOR_GRAY2BGR);else if(original_.channels()==4)cv::cvtColor(original_,overlay,cv::COLOR_BGRA2BGR);else overlay=original_.clone();
         const auto&ps=windows_[active_].relationships;
         if(k<0||k>=ps.size()){relImage_->showImage(overlay,true);relStatus_->setText("Select or add a relationship pair.");refreshingRel_=false;return;}
@@ -3505,7 +4428,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         if(!p.operation.isEmpty()){
             auto val=derivedNumber(p,previewRelationshipNumbers(k));QSignalBlocker block(relTable_);relTable_->setRowCount(1);
             auto*check=new QTableWidgetItem;check->setFlags(Qt::ItemIsEnabled|Qt::ItemIsUserCheckable);check->setData(Qt::UserRole,"value");check->setCheckState(p.enabled.contains("value")?Qt::Checked:Qt::Unchecked);relTable_->setItem(0,0,check);
-            QStringList cells={p.operation,measurementText(val.value,val.unit,calibrationScale(windows_[active_])),val.unit};for(int i=0;i<cells.size();++i){auto*item=new QTableWidgetItem(cells[i]);item->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable);relTable_->setItem(0,i+1,item);}
+            QStringList cells={p.operation,measurementText(val.value,val.unit,val.scale),val.unit};for(int i=0;i<cells.size();++i){auto*item=new QTableWidgetItem(cells[i]);item->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable);relTable_->setItem(0,i+1,item);}
             for(int c=4;c<=5;++c){const auto&lim=c==4?p.minimum:p.maximum;auto*item=new QTableWidgetItem(lim.contains("value")?QString::number(lim.value("value"),'g',12):QString());item->setData(Qt::UserRole,"value");relTable_->setItem(0,c,item);}
             bool pass=std::isfinite(val.value)&&(!p.minimum.contains("value")||val.value>=p.minimum.value("value"))&&(!p.maximum.contains("value")||val.value<=p.maximum.value("value"));relTable_->item(0,2)->setForeground(QBrush(pass?QColor("#00864c"):QColor("#c02020")));
             for(auto key:{"relRankA","relRankB"})if(auto*rank=findChild<QSpinBox*>(key))rank->setEnabled(false);
@@ -3513,6 +4436,8 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         }
         auto*a=relationshipFeature(p.aId),*b=relationshipFeature(p.bId);QString group=relationGroup(a,b);
         if(!a||!b||!a->enabled||!b->enabled||group.isEmpty()){relImage_->showImage(overlay,true);relStatus_->setText("Source detection missing, disabled or unsupported.");refreshingRel_=false;return;}
+        const double scale=relationshipScale(*a,*b,calibrationScale(windows_[active_]));
+        const bool conflictingScale=a->mmPerPixel>0&&b->mmPerPixel>0&&scale==0;
         auto*ra=findChild<QSpinBox*>("relRankA");auto*rb=findChild<QSpinBox*>("relRankB");
         if(ra&&rb){QSignalBlocker ba(ra),bb(rb);ra->setEnabled(geometryType(a)=="contour");rb->setEnabled(geometryType(b)=="contour");ra->setValue(p.rankA);rb->setValue(p.rankB);}
         QString error;auto ga=getRelationshipGeometry(*a,error);auto gb=p.aId==p.bId?ga:getRelationshipGeometry(*b,error);
@@ -3530,8 +4455,8 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
             int row=relTable_->rowCount();relTable_->insertRow(row);
             auto*check=new QTableWidgetItem;check->setFlags(Qt::ItemIsEnabled|Qt::ItemIsUserCheckable);check->setData(Qt::UserRole,id);
             bool show=p.enabled.contains(id);check->setCheckState(show?Qt::Checked:Qt::Unchecked);relTable_->setItem(row,0,check);
-            auto*label=new QTableWidgetItem(QString::fromStdString(entry.label));relTable_->setItem(row,1,label);
-            auto*value=new QTableWidgetItem(val.valid()?measurementText(val.v,QString::fromStdString(entry.unit),calibrationScale(windows_[active_])):"N/A");relTable_->setItem(row,2,value);
+            auto*label=new QTableWidgetItem(QString::fromStdString(entry.label));label->setToolTip(label->text());relTable_->setItem(row,1,label);
+            auto*value=new QTableWidgetItem(val.valid()?measurementText(val.v,QString::fromStdString(entry.unit),scale):"N/A");relTable_->setItem(row,2,value);
             relTable_->setItem(row,3,new QTableWidgetItem(QString::fromStdString(entry.unit)));
             for(int col=1;col<=3;++col)relTable_->item(row,col)->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable);
             for(int col=4;col<=5;++col){const auto&lim=col==4?p.minimum:p.maximum;auto*item=new QTableWidgetItem(lim.contains(id)?QString::number(lim.value(id),'g',12):QString());item->setData(Qt::UserRole,id);relTable_->setItem(row,col,item);}
@@ -3553,6 +4478,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         }
         relImage_->showImage(overlay,true);
         relStatus_->setText(ok?QString("Geometry pair #%1 + #%2 | %3 | %4 selected relationships").arg(p.aId).arg(p.bId).arg(group).arg(p.enabled.size()):error);
+        if(ok&&conflictingScale)relStatus_->setText(relStatus_->text()+" | Different mm/px ratios. Showing pixels.");
         refreshingRel_=false;
     }
     void dragEnterEvent(QDragEnterEvent* e)override{if(page_==1&&e->mimeData()->hasUrls())e->acceptProposedAction();}
@@ -3649,7 +4575,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         if(img.empty()){fail("No enabled inspection image");return;}
         if(wi>=0){int id=windows_[wi].imageSourceId;img=runSourceImages_.value(id);if(img.empty()){fail("Inspection disabled or missing source");return;}filename=QFileInfo(runSourcePaths_.value(id)).fileName();}
         else if(used.size()==1&&!batch)filename=QFileInfo(runSourcePaths_.value(*used.begin())).fileName();
-        if(wi>=0){cv::Mat overlay=vizalg::bgr(img);for(const auto&n:flow_.nodes)if(n.type=="Inspection"&&n.window==wi&&n.anchor){runStatus_->setText("Anchored block requires upstream results. Run the full flowchart.");return;}bool ok=false;try{ok=windows_[wi].enabled&&executeInspection(wi,img,filename,overlay)&&!flowInspectionFault_;}catch(const std::exception&e){runStatus_->setText(QString("Block error: ")+e.what());return;}runImage_->showImage(overlay,true);runStatus_->setText(QString(ok?"Block OK":"Block NG")+sizeNote);return;}
+        if(wi>=0){cv::Mat overlay=vizalg::bgr(img);bool ok=false;try{ok=windows_[wi].enabled&&executeInspection(wi,img,filename,overlay)&&!flowInspectionFault_;}catch(const std::exception&e){runStatus_->setText(QString("Block error: ")+e.what());return;}runImage_->showImage(overlay,true);runStatus_->setText(QString(ok?"Block OK":"Block NG")+sizeNote);return;}
         executeFlow(img,filename);
         if(!sizeNote.isEmpty())runStatus_->setText(runStatus_->text()+sizeNote);
     }
@@ -3658,12 +4584,11 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         QHash<int,int> owners;for(const auto&n:flow_.nodes)if(n.type=="Inspection")for(const auto&f:windows_[n.window].detections)if(f.enabled)owners[f.instanceId]=n.id;
         for(const auto&n:flow_.nodes){QSet<int> parents;QVector<int> todo{n.id};for(int i=0;i<todo.size();++i)for(const auto&edge:flow_.edges)if(edge.to==todo[i]&&!parents.contains(edge.from)){parents.insert(edge.from);todo<<edge.from;}
             auto valid=[&](int f){return f<0?parents.contains(-f):f>0&&owners.contains(f)&&parents.contains(owners.value(f));};
-            bool needA=n.anchor||n.type=="Calculation"||n.type=="Comparison"||n.type=="Data Transfer"||n.type=="Relationship"||(n.type=="Switch"&&n.feature!=0);
+            bool needA=n.type=="Calculation"||n.type=="Comparison"||n.type=="Data Transfer"||n.type=="Relationship"||(n.type=="Switch"&&n.feature!=0);
             bool needB=n.type=="Relationship"||(n.type=="Calculation"&&n.featureB!=0);
             if((needA&&!valid(n.feature))||(needB&&!valid(n.featureB)))return flowName(n)+": select a connected upstream output";
             auto featureSource=[&](int f){auto*p=flow_.node(owners.value(f,-1));return p&&p->type=="Inspection"?windows_[p->window].imageSourceId:-1;};
             if(n.type=="Inspection"&&!sourceExists(windows_[n.window].imageSourceId))return flowName(n)+": invalid image source";
-            if(n.anchor&&n.type=="Inspection"&&!sameImageFrame(featureSource(n.feature),windows_[n.window].imageSourceId))return flowName(n)+": anchor requires the same image source";
             if(n.type=="Relationship"&&(featureSource(n.feature)<0||!sameImageFrame(featureSource(n.feature),featureSource(n.featureB))))return flowName(n)+": geometry requires the same image source";
             if((n.type=="Comparison"||n.type=="Relationship"||(n.type=="Switch"&&n.feature))&&n.low>n.high)return flowName(n)+": minimum exceeds maximum";
         }return {};
@@ -3684,7 +4609,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
             else if(inputs.isEmpty()){state=2;detail="No active input";}
             else if(n->type=="Inspection"){
                 if(!windows_[n->window].enabled){state=2;detail="Disabled";}
-                else{QElapsedTimer timer;timer.start();int sourceId=windows_[n->window].imageSourceId;const cv::Mat blockImg=runSourceImages_.value(sourceId);QString blockFile=QFileInfo(runSourcePaths_.value(sourceId)).fileName();cv::Mat overlay=vizalg::bgr(blockImg);try{QPointF shift;bool ready=true;if(n->anchor){auto g=flowGeometry_.value(n->feature);ready=available(n->feature)&&g.valid&&g.kind==vision_rel::Geometry::Circle&&!(windows_[n->window].fixture.taught()&&windows_[n->window].fixture.enabled);if(ready)shift=QPointF(g.center.x-n->low,g.center.y-n->high);}if(!ready){state=3;detail="Missing circle anchor or conflicting fixture alignment";}else{state=executeInspection(n->window,blockImg,blockFile,overlay,shift)?1:0;if(flowInspectionFault_)state=3;}}catch(const std::exception&e){state=3;detail=QString::fromUtf8(e.what());}catch(...){state=3;detail="Unknown inspection exception";}flowOverlays_[id]=overlay;last=overlay;flowReview_->addItem(flowName(*n),id);detail+=QString(" | %1 / %2 [%3 ms]").arg(sourceLabel(sourceId)).arg(blockFile).arg(timer.elapsed());}
+                else{QElapsedTimer timer;timer.start();int sourceId=windows_[n->window].imageSourceId;const cv::Mat blockImg=runSourceImages_.value(sourceId);QString blockFile=QFileInfo(runSourcePaths_.value(sourceId)).fileName();cv::Mat overlay=vizalg::bgr(blockImg);try{state=executeInspection(n->window,blockImg,blockFile,overlay)?1:0;if(flowInspectionFault_)state=3;}catch(const std::exception&e){state=3;detail=QString::fromUtf8(e.what());}catch(...){state=3;detail="Unknown inspection exception";}flowOverlays_[id]=overlay;last=overlay;flowReview_->addItem(flowName(*n),id);detail+=QString(" | %1 / %2 [%3 ms]").arg(sourceLabel(sourceId)).arg(blockFile).arg(timer.elapsed());}
             }else if(n->type=="Calculation"||n->type=="Data Transfer"||n->type=="Comparison"){
                 state=3;detail="Missing upstream numeric output or invalid operation";
                 if(n->feature&&available(n->feature)&&flowValues_.contains(n->feature)){
@@ -3701,9 +4626,9 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 else state=inputs.first();
             }else if(n->type=="Relationship"){
                 state=3;detail="Missing or incompatible geometry / limits";
-                if(available(n->feature)&&available(n->featureB)&&flowGeometry_.contains(n->feature)&&flowGeometry_.contains(n->featureB)&&n->low<=n->high){auto a=flowGeometry_.value(n->feature),b=flowGeometry_.value(n->featureB);for(const auto&e:vision_rel::catalog())if(QString::fromStdString(e.id)==n->relation){auto kind=[](const vision_rel::Geometry&g){return g.kind==vision_rel::Geometry::Line?QString("line"):g.kind==vision_rel::Geometry::Circle?QString("circle"):QString("contour");};QString x=kind(a),y=kind(b);QString group=x==y?x+"_"+y:(x=="contour"||y=="contour")?QString("contour_")+(x=="contour"?y:x):QString("line_circle");if(QString::fromStdString(e.group)!=group)break;vision_rel::contour_rel::select(a,1);vision_rel::contour_rel::select(b,1);vision_rel::contour_rel::order(a,b);auto value=e.fn(a,b);if(value.valid()){flowValues_[-id]=value.v;state=value.v>=n->low&&value.v<=n->high;double scaleA=0,scaleB=0;int sourceA=-1,sourceB=-1;
-                    for(const auto& w:windows_)for(const auto& f:w.detections){if(f.instanceId==n->feature){scaleA=calibrationScale(w);sourceA=w.imageSourceId;}if(f.instanceId==n->featureB){scaleB=calibrationScale(w);sourceB=w.imageSourceId;}}
-                    double k=sourceA>=0&&sourceB>=0&&sameImageFrame(sourceA,sourceB)&&scaleA>0&&std::abs(scaleA-scaleB)<=1e-9*scaleA?scaleA:0.;
+                if(available(n->feature)&&available(n->featureB)&&flowGeometry_.contains(n->feature)&&flowGeometry_.contains(n->featureB)&&n->low<=n->high){auto a=flowGeometry_.value(n->feature),b=flowGeometry_.value(n->featureB);for(const auto&e:vision_rel::catalog())if(QString::fromStdString(e.id)==n->relation){auto kind=[](const vision_rel::Geometry&g){return g.kind==vision_rel::Geometry::Line?QString("line"):g.kind==vision_rel::Geometry::Circle?QString("circle"):QString("contour");};QString x=kind(a),y=kind(b);QString group=x==y?x+"_"+y:(x=="contour"||y=="contour")?QString("contour_")+(x=="contour"?y:x):QString("line_circle");if(QString::fromStdString(e.group)!=group)break;vision_rel::contour_rel::select(a,1);vision_rel::contour_rel::select(b,1);vision_rel::contour_rel::order(a,b);auto value=e.fn(a,b);if(value.valid()){flowValues_[-id]=value.v;state=value.v>=n->low&&value.v<=n->high;const DetectionFeature* fa=nullptr;const DetectionFeature* fb=nullptr;double legacyA=0,legacyB=0;int sourceA=-1,sourceB=-1;
+                    for(const auto& w:windows_)for(const auto& f:w.detections){if(f.instanceId==n->feature){fa=&f;legacyA=calibrationScale(w);sourceA=w.imageSourceId;}if(f.instanceId==n->featureB){fb=&f;legacyB=calibrationScale(w);sourceB=w.imageSourceId;}}
+                    double k=fa&&fb&&sameImageFrame(sourceA,sourceB)?relationshipScale(*fa,*fb,sharedPositiveScale(legacyA,legacyB)):0.;
                     QString unit=QString::fromStdString(e.unit);detail=measurementText(value.v,unit,k)+(pixelPower(unit)?QString():" "+unit);}break;}}
             }else{
                 int passes=std::count(inputs.begin(),inputs.end(),1);QString logic=(n->type=="Parallel"||n->type=="Sequential")?"AND":n->logic;
@@ -3720,7 +4645,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         bool pass=finalState==1&&!fault;report("FINAL INSPECTION",fault?"Execution error":finalState==2?"No active result path":"Flowchart complete",pass?"OK":"NG");runStatus_->setText(filename+(pass?": FINAL OK":": FINAL NG"));runImage_->showImage(last,true);
         if(flowScene_)refreshWindows();
     }
-    bool executeInspection(int wi,const cv::Mat& img,const QString& filename,cv::Mat& overlay,QPointF shift=QPointF()){auto w=windows_[wi];for(auto&r:w.rois)r.center+=shift;int count=0,ng=0;flowInspectionFault_=false;
+    bool executeInspection(int wi,const cv::Mat& img,const QString& filename,cv::Mat& overlay){auto w=windows_[wi];int count=0,ng=0;flowInspectionFault_=false;
         QHash<int,vision_rel::Geometry> relationshipCache;
         auto addRow=[&](QString label,QString value,bool pass){int row=runTable_->rowCount();runTable_->insertRow(row);
             QStringList cells={filename,label,value,pass?"OK":"NG",w.name};for(int k=0;k<5;++k)runTable_->setItem(row,k,new QTableWidgetItem(cells[k]));
@@ -3751,6 +4676,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         }
         const double mmScale=calibrationScale(w);
         for(auto&f:w.detections){if(!f.enabled)continue;
+            const double detectionScale=featureScale(f,mmScale);
             if(isCalibration(f)){
                 if(mmScale<=0){addRow("Calibration","Invalid reference lengths: enter positive px and mm",false);flowInspectionFault_=true;++ng;}
                 else addRow("Calibration",QString("1 px = %1 mm").arg(mmScale,0,'g',12),true);
@@ -3782,7 +4708,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 relationshipGeometry.kind=vision_rel::Geometry::Line;relationshipGeometry.valid=coordinateSafe&&valid&&cv::norm(r.b-r.a)>1e-5;relationshipGeometry.a=crop.toFrame(r.a);relationshipGeometry.b=crop.toFrame(r.b);
                 vision_measure::LineGeometry g;g.valid=valid;g.a=r.a;g.b=r.b;g.points=r.edge_points;g.rate=r.rate;
                 for(const auto&m:vision_measure::lineMeasurements(g))if(f.visibleMeasurements.contains(QString::fromStdString(m.id)))
-                    addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),mmScale),std::isfinite(m.value));
+                    addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),detectionScale),std::isfinite(m.value));
             }else if(f.name=="Circle Existence"){
                 auto r=ns_circle_pa::run(processed,f.circle);valid=r.fitted_radius>0;pass=r.decision==1;value=r.fitted_radius*2;message=QString::fromStdString(r.message);
                 geomCircles.push_back({f.circle.center,-float(f.circle.c1_rad)});geomCircles.push_back({f.circle.center,-float(f.circle.c2_rad)});
@@ -3790,15 +4716,15 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 relationshipGeometry.kind=vision_rel::Geometry::Circle;relationshipGeometry.valid=coordinateSafe&&valid&&r.used_points>=3;relationshipGeometry.center=crop.toFrame(r.fitted_center);relationshipGeometry.radius=r.fitted_radius*crop.scale();
                 vision_measure::CircleGeometry g;g.valid=valid;g.center=r.fitted_center;g.radius=r.fitted_radius;g.points=r.edge_points;g.rate=r.rate;
                 for(const auto&m:vision_measure::circleMeasurements(g))if(f.visibleMeasurements.contains(QString::fromStdString(m.id)))
-                    addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),mmScale),std::isfinite(m.value));
+                    addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),detectionScale),std::isfinite(m.value));
             }else if(f.name=="Color Patch Count"){
                 auto r=runPatchCount(processed,f);valid=r.valid;pass=r.pass;value=r.value;message=QString::fromStdString(r.message);
-                for(const auto&m:r.measurements)if(f.visibleMeasurements.contains(QString::fromStdString(m.id)))addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),mmScale),r.valid);
+                for(const auto&m:r.measurements)if(f.visibleMeasurements.contains(QString::fromStdString(m.id)))addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),detectionScale),r.valid);
             }else if(f.name=="Color Measurement"){
                 auto r=runColorMeasurement(processed,f);
                 valid=r.valid;pass=r.pass;value=r.value;message=QString::fromStdString(r.message);
                 for(const auto&m:r.measurements)if(f.visibleMeasurements.contains(QString::fromStdString(m.id)))
-                    addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),mmScale),std::isfinite(m.value));
+                    addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),detectionScale),std::isfinite(m.value));
             }else if(f.name=="Color Recognition"){
                 auto r=runColorRecognition(processed,f,false);
                 valid=r.valid;pass=r.pass;value=r.value;message=QString::fromStdString(r.message);
@@ -3828,7 +4754,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                                                     [&crop](const cv::Point2f&p){return crop.toFrame(p);});
                 valid=r.ran;pass=r.pass;value=r.count;message=codeMessage(r);
                 for(const auto&m:codeEntries(r))if(f.visibleMeasurements.contains(QString::fromStdString(m.id)))
-                    addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),mmScale),std::isfinite(m.value));
+                    addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),detectionScale),std::isfinite(m.value));
                 geomBoxes.push_back(f.codeRect);
             }else if(sv_deep_learning::Model dm;sv_deep_learning::modelOf(f.name,&dm)){
                 // The plugin's own drawing, carried from the crop onto the frame.
@@ -3836,7 +4762,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                                                    [&crop](const cv::Point2f&p){return crop.toFrame(p);});
                 valid=r.ran;pass=r.pass;value=r.value;message=dlMessage(r,f.extraParams);if(!r.ran)flowInspectionFault_=true;
                 for(const auto&m:dlEntries(dm,r))if(f.visibleMeasurements.contains(QString::fromStdString(m.id)))
-                    addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),mmScale),std::isfinite(m.value));
+                    addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),detectionScale),std::isfinite(m.value));
             }else if(f.name=="Scratch Detection"){
                 vizalg::Config cfg;for(double v:f.extraParams)cfg.p.push_back(v);
                 auto rect=f.contourRect.empty()?cv::Rect(0,0,processed.cols,processed.rows):f.contourRect;
@@ -3849,7 +4775,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 };
                 drawPaths(r.maskPaths,cv::Scalar(0,255,255),1);drawPaths(r.defects,cv::Scalar(0,0,255),2);
                 for(const auto&m:r.measurements)if(f.visibleMeasurements.contains(QString::fromStdString(m.id)))
-                    addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),mmScale),r.valid);
+                    addRow(f.name+" #"+QString::number(f.instanceId)+" / "+QString::fromStdString(m.label),measurementText(m.value,QString::fromStdString(m.label),detectionScale),r.valid);
             }else if(f.name == "Thread Points"){
                 const auto result = runThreadPoints(processed, f);
                 valid = result.valid;
@@ -3863,7 +4789,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                     if (!withinLimits) message += " | NG " + label;
                     if (f.visibleMeasurements.contains(QString::fromStdString(measurement.id)))
                         addRow(f.name + " #" + QString::number(f.instanceId) + " / " + label,
-                               measurementText(measurement.value, label, mmScale, 2),
+                               measurementText(measurement.value, label, detectionScale, 2),
                                withinLimits && std::isfinite(measurement.value));
                 }
                 if (coordinateSafe) {
@@ -3892,7 +4818,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                     if (!f.visibleMeasurements.contains(id)) continue;
                     const auto label = QString::fromStdString(measurement.label);
                     addRow(f.name+" #"+QString::number(f.instanceId)+" / "+label,
-                           measurementText(measurement.value,label,mmScale,2),
+                           measurementText(measurement.value,label,detectionScale,2),
                            std::isfinite(measurement.value) && r.pass);
                 }
                 geomBoxes.push_back(rectBox(roi));
@@ -3952,7 +4878,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
             if(valid&&std::isfinite(value))flowValues_[f.instanceId]=value;
             count++;if(!pass||!valid)ng++;pass=pass&&valid;
             const bool scoreInMessage = f.name == "Contour Existence" && contourExistenceUsesShape(f);
-            addRow(f.name+QString(" #%1 (ROI %2)%3").arg(f.instanceId).arg(f.roiId).arg(crop.aligned?" [aligned]":""),valid&&!scoreInMessage?measurementText(value,f.name=="Circle Existence"?QString("px"):QString(),mmScale,2)+" | "+message:message,pass);
+            addRow(f.name+QString(" #%1 (ROI %2)%3").arg(f.instanceId).arg(f.roiId).arg(crop.aligned?" [aligned]":""),valid&&!scoreInMessage?measurementText(value,f.name=="Circle Existence"?QString("px"):QString(),detectionScale,2)+" | "+message:message,pass);
             const cv::Scalar verdict=pass?cv::Scalar(0,200,0):cv::Scalar(0,0,220);
             if(crop.aligned){
                 // The source ROI where it sits on the moved part, and the
@@ -3983,11 +4909,12 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                     if(!rel.enabled.contains("value"))continue;++count;auto v=derivedNumber(rel,relNumbers);
                     bool valid=std::isfinite(v.value);bool pass=valid&&(!rel.minimum.contains("value")||v.value>=rel.minimum.value("value"))&&(!rel.maximum.contains("value")||v.value<=rel.maximum.value("value"));
                     if(valid)relNumbers.insert(relKey(rel.id,"value"),v);if(!pass)++ng;if(!valid)flowInspectionFault_=true;
-                    addRow(prefix+rel.operation,valid?measurementText(v.value,v.unit,mmScale)+(pixelPower(v.unit)?QString():" "+v.unit):"Invalid or unavailable relationship input",pass);continue;
+                    addRow(prefix+rel.operation,valid?measurementText(v.value,v.unit,v.scale)+(pixelPower(v.unit)?QString():" "+v.unit):"Invalid or unavailable relationship input",pass);continue;
                 }
                 const DetectionFeature *fa=nullptr,*fb=nullptr;
                 for(const auto&f:w.detections){if(f.instanceId==rel.aId&&f.enabled)fa=&f;if(f.instanceId==rel.bId&&f.enabled)fb=&f;}
                 if(!fa||!fb){++count;++ng;flowInspectionFault_=true;addRow(prefix+"Relationship","Missing or disabled source detection",false);continue;}
+                const double scale=relationshipScale(*fa,*fb,mmScale);
                 QString group=relationGroup(fa,fb),err="Detection failed, rank unavailable or geometric preprocessing changed coordinates";
                 auto ga=relationshipCache.value(rel.aId);auto gb=relationshipCache.value(rel.bId);
                 vision_rel::contour_rel::select(ga,rel.rankA);vision_rel::contour_rel::select(gb,rel.rankB);
@@ -3999,10 +4926,10 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                     ++matched;++count; if(!ga.valid||!gb.valid){addRow(prefix+QString::fromStdString(entry.label),"Invalid source: "+err,false);++ng;flowInspectionFault_=true;continue;}
                     auto v=entry.fn(ga,gb);
                     if(!v.valid()){addRow(prefix+QString::fromStdString(entry.label),"Unavailable",false);++ng;flowInspectionFault_=true;continue;}
-                    relNumbers.insert(relKey(rel.id,key),RelNumber{v.v,QString::fromStdString(entry.unit)});
+                    relNumbers.insert(relKey(rel.id,key),RelNumber{v.v,QString::fromStdString(entry.unit),scale});
                     bool pass=(!rel.minimum.contains(key)||v.v>=rel.minimum.value(key))&&(!rel.maximum.contains(key)||v.v<=rel.maximum.value(key));
                     if(!pass)++ng;
-                    addRow(prefix+QString::fromStdString(entry.label),measurementText(v.v,QString::fromStdString(entry.unit),mmScale)+(pixelPower(QString::fromStdString(entry.unit))?QString():" "+QString::fromStdString(entry.unit)),pass);
+                    addRow(prefix+QString::fromStdString(entry.label),measurementText(v.v,QString::fromStdString(entry.unit),scale)+(pixelPower(QString::fromStdString(entry.unit))?QString():" "+QString::fromStdString(entry.unit)),pass);
                     if(v.witness){cv::line(overlay,v.p,v.q,cv::Scalar(90,255,100),2,cv::LINE_AA);
                         auto mid=(v.p+v.q)*.5f;cv::putText(overlay,std::to_string(v.v).substr(0,7),mid,cv::FONT_HERSHEY_SIMPLEX,.55,cv::Scalar(90,255,100),2);}
                 }
@@ -4041,7 +4968,9 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
              }}
             for(auto dv:j.value("detections").toArray()){auto jd=dv.toObject();DetectionFeature d;d.instanceId=jd.value("instance_id").toInt(++maxDetectionId);
                 maxDetectionId=std::max(maxDetectionId,d.instanceId);
-                d.name=jd.value("name").toString();auto sr=jd.value("spot_roi").toArray();if(sr.size()==4)d.spotRect=cv::Rect(sr[0].toInt(),sr[1].toInt(),sr[2].toInt(),sr[3].toInt());if(d.name=="Edge Count")d.name="Edge Existence";d.category=jd.value("category").toString();d.roiId=jd.value("roi_id").toInt();d.enabled=jd.value("enabled").toBool(true);d.roiAlignment=jd.value("roi_alignment").toBool(false);auto jl=jd.value("line").toObject();if(!jl.isEmpty()){
+                d.name=jd.value("name").toString();
+                d.mmPerPixel=jd.value("mm_per_pixel").toDouble(-1.0);
+                auto sr=jd.value("spot_roi").toArray();if(sr.size()==4)d.spotRect=cv::Rect(sr[0].toInt(),sr[1].toInt(),sr[2].toInt(),sr[3].toInt());if(d.name=="Edge Count")d.name="Edge Existence";d.category=jd.value("category").toString();d.roiId=jd.value("roi_id").toInt();d.enabled=jd.value("enabled").toBool(true);d.roiAlignment=jd.value("roi_alignment").toBool(false);d.roiLocked=jd.value("roi_locked").toBool(false);auto jl=jd.value("line").toObject();if(!jl.isEmpty()){
                 d.line.direction=jl.value("direction").toInt();d.line.polarity=jl.value("polarity").toInt();d.line.sensitivity=jl.value("sensitivity").toInt(60);d.line.line_rate=jl.value("line_rate").toDouble(60);d.line.scan_count=jl.value("scan_count").toInt(30);d.line.max_fit_error=jl.value("max_fit_error").toDouble(3);auto c=jl.value("center").toArray(),z=jl.value("size").toArray();if(c.size()==2&&z.size()==2)d.line.search=cv::RotatedRect(cv::Point2f(c[0].toDouble(),c[1].toDouble()),cv::Size2f(z[0].toDouble(),z[1].toDouble()),jl.value("angle").toDouble());}
                 auto jc=jd.value("circle").toObject();if(!jc.isEmpty()){
                     auto&a=d.circle;a.center=cv::Point2f(jc.value("cx").toDouble(-1),jc.value("cy").toDouble(-1));
@@ -4216,7 +5145,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
             restored.push_back(w);
         }
         if(restored.isEmpty()){QMessageBox::warning(this,"Load","No inspection windows in project.");return;}
-        windows_=restored;flow_.load(root.value("flowchart").toObject(),windows_.size());flowSelected_=0;flowStates_.clear();active_=0;nextRoiId_=maxROI+1;nextDetectionId_=maxDetectionId+1;nextRelationshipId_=maxRelId+1;userEdit_->setText(root.value("operator").toString());projectEdit_->setText(root.value("project_name").toString());imageSources_.clear();for(auto value:root.value("image_sources").toArray()){auto j=value.toObject();QString p=j.value("path").toString();if(QDir::isRelativePath(p)&&!p.isEmpty())p=QDir(QFileInfo(path).absolutePath()).filePath(p);imageSources_.push_back({j.value("name").toString(QString("Image %1").arg(imageSources_.size()+1)),p,qBound(0,j.value("crop").toInt(),2),decodeSource(p)});}if(imageSources_.isEmpty()){QString p=root.value("image_path").toString();imageSources_.push_back({"Image 1",p,qBound(0,root.value("import_crop_mode").toInt(),2),decodeSource(p)});}QVector<ImageSource> independent;for(auto &w:windows_){ImageSource src;if(sourceExists(w.imageSourceId))src=imageSources_[w.imageSourceId];src.name=w.name+" image";w.imageSourceId=independent.size();independent.push_back(src);}imageSources_=independent;importSource_=0;runFiles_.clear();showImportSource(0);QStringList missing;for(const auto&src:imageSources_)if(src.raw.empty())missing<<src.name;if(!missing.isEmpty())QMessageBox::warning(this,"Image missing","Reimport these sources before running: "+missing.join(", "));navigate(2);
+        flowHistory_.clear();windows_=restored;flow_.load(root.value("flowchart").toObject(),windows_.size());flowSelected_=0;flowStates_.clear();active_=0;nextRoiId_=maxROI+1;nextDetectionId_=maxDetectionId+1;nextRelationshipId_=maxRelId+1;userEdit_->setText(root.value("operator").toString());projectEdit_->setText(root.value("project_name").toString());imageSources_.clear();for(auto value:root.value("image_sources").toArray()){auto j=value.toObject();QString p=j.value("path").toString();if(QDir::isRelativePath(p)&&!p.isEmpty())p=QDir(QFileInfo(path).absolutePath()).filePath(p);imageSources_.push_back({j.value("name").toString(QString("Image %1").arg(imageSources_.size()+1)),p,qBound(0,j.value("crop").toInt(),2),decodeSource(p)});}if(imageSources_.isEmpty()){QString p=root.value("image_path").toString();imageSources_.push_back({"Image 1",p,qBound(0,root.value("import_crop_mode").toInt(),2),decodeSource(p)});}QVector<ImageSource> independent;for(auto &w:windows_){ImageSource src;if(sourceExists(w.imageSourceId))src=imageSources_[w.imageSourceId];src.name=w.name+" image";w.imageSourceId=independent.size();independent.push_back(src);}imageSources_=independent;importSource_=0;runFiles_.clear();showImportSource(0);QStringList missing;for(const auto&src:imageSources_)if(src.raw.empty())missing<<src.name;if(!missing.isEmpty())QMessageBox::warning(this,"Image missing","Reimport these sources before running: "+missing.join(", "));navigate(2);
     }
     void saveProject(){QString path=QFileDialog::getSaveFileName(this,"Save Inspection Project","inspection_project.json","Project JSON (*.json)");if(path.isEmpty())return;QJsonObject top;top["version"]=3;QJsonArray sources;for(const auto&src:imageSources_)sources.append(QJsonObject{{"name",src.name},{"path",src.path},{"crop",src.crop}});top["image_sources"]=sources;top["next_relationship_id"]=nextRelationshipId_;top["operator"]=userEdit_->text();top["project_name"]=projectEdit_->text();top["image_path"]=imageSources_[0].path;top["import_crop_mode"]=imageSources_[0].crop;QJsonArray wins;QStringList fixtureSaveErrors;
         for(const auto&w:windows_){QJsonObject jw;jw["name"]=w.name;jw["description"]=w.description;jw["enabled"]=w.enabled;jw["image_source_id"]=w.imageSourceId;QJsonArray rois,steps;for(const auto&r:w.rois){QJsonObject j;j["id"]=r.id;j["type"]=r.type;j["cx"]=r.center.x();j["cy"]=r.center.y();j["width"]=r.width;j["height"]=r.height;j["angle"]=r.angle;j["inner"]=r.inner;rois.append(j);}jw["rois"]=rois;for(const auto&s:w.steps){QJsonObject j;j["op"]=int(s.op);j["enabled"]=s.enabled;j["min_thresh"]=s.min_thresh;j["max_thresh"]=s.max_thresh;j["part_dark"]=s.part_dark;j["kernel_size"]=s.kernel_size;j["kernel_shape"]=s.kernel_shape;j["iterations"]=s.iterations;j["component_min_area"]=s.component_min_area;j["component_max_area"]=s.component_max_area;j["component_connectivity"]=s.component_connectivity;j["component_invert"]=s.component_invert;j["sigma"]=s.sigma;j["strength"]=s.strength;j["threshold1"]=s.threshold1;j["threshold2"]=s.threshold2;j["norm_low"]=s.norm_low;j["norm_high"]=s.norm_high;j["clip_limit"]=s.clip_limit;j["tile_size"]=s.tile_size;j["stretch_low_percent"]=s.stretch_low_percent;j["stretch_high_percent"]=s.stretch_high_percent;j["color_space"]=s.color_space;j["color_channel"]=s.color_channel;j["flip_code"]=s.flip_code;j["angle_deg"]=s.angle_deg;j["scale"]=s.scale;j["crop"]=QJsonArray{s.crop.x,s.crop.y,s.crop.width,s.crop.height};j["color_min"]=QJsonArray{s.color_min[0],s.color_min[1],s.color_min[2]};j["color_max"]=QJsonArray{s.color_max[0],s.color_max[1],s.color_max[2]};QJsonArray a,p;for(int r=0;r<2;r++)for(int c=0;c<3;c++)a.append(s.affine(r,c));for(int r=0;r<3;r++)for(int c=0;c<3;c++)p.append(s.perspective(r,c));j["affine"]=a;j["perspective"]=p;steps.append(j);}jw["steps"]=steps;jw["pixel_to_mm"]=w.pixelToMm;
@@ -4242,7 +5171,8 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 jf["method_check"]=QString::fromStdString(fx.model.checkSummary);
                 jw["fixture"]=jf;
             }
-            QJsonArray detections;for(const auto&d:w.detections){QJsonObject obj;obj["instance_id"]=d.instanceId;obj["name"]=d.name;obj["category"]=d.category;obj["roi_id"]=d.roiId;obj["enabled"]=d.enabled;obj["roi_alignment"]=d.roiAlignment;
+            QJsonArray detections;for(const auto&d:w.detections){QJsonObject obj;obj["instance_id"]=d.instanceId;obj["name"]=d.name;obj["category"]=d.category;obj["roi_id"]=d.roiId;obj["enabled"]=d.enabled;obj["roi_alignment"]=d.roiAlignment;obj["roi_locked"]=d.roiLocked;
+                if(d.mmPerPixel>=0)obj["mm_per_pixel"]=d.mmPerPixel;
             QJsonArray ep;for(double v:d.extraParams)ep.append(v);obj["extra_params"]=ep;
             if(d.name=="Color Patch Count"){
                 auto r=d.colorRect;obj["patch_detection_roi"]=QJsonArray{r.x,r.y,r.width,r.height};obj["patch_category"]=d.recognitionCategory;QJsonArray colors,shields;

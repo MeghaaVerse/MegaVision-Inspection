@@ -7,8 +7,7 @@ struct FlowNode {
     int id=0, window=-1, threshold=2, feature=0, featureB=0;
     QString type, name, logic="AND", relation, operation="Add";
     double constant=0;
-    double low=0, high=1e9; // Inspection: optional circle-anchor reference X/Y
-    bool anchor=false;
+    double low=0, high=1e9;
     QPointF pos;
 };
 struct FlowEdge {int from=0,to=0; QString port="Always";};
@@ -26,14 +25,78 @@ struct FlowGraph {
     }
     bool connectNodes(int a,int b,QString port){if(!node(a)||!node(b)||a==b||node(a)->type=="Result"||node(b)->type=="Start")return false;for(const auto&e:edges)if(e.from==a&&e.to==b&&(e.port==port||e.port=="Always"||port=="Always"))return false;edges<<FlowEdge{a,b,port};QVector<int> o;if(!order(o)){edges.removeLast();return false;}return true;}
     void reset(int count){nodes.clear();edges.clear();next=1;int s=add("Start","Start");for(int i=0;i<count;++i){int b=add("Inspection",QString("Block %1").arg(i+1),i);connectNodes(s,b,"Always");}int r=add("Result","Final Result");node(s)->pos=QPointF(40+110*(count-1),20);node(r)->pos=QPointF(40+110*(count-1),260);for(auto&n:nodes)if(n.type=="Inspection")n.pos=QPointF(40+220*n.window,135);for(const auto&n:nodes)if(n.type=="Inspection")connectNodes(n.id,r,"Always");}
-    QJsonObject save()const{QJsonArray ns,es;for(const auto&n:nodes)ns.append(QJsonObject{{"id",n.id},{"window",n.window},{"type",n.type},{"name",n.name},{"logic",n.logic},{"threshold",n.threshold},{"feature",n.feature},{"feature_b",n.featureB},{"anchor",n.anchor},{"relation",n.relation},{"operation",n.operation},{"constant",n.constant},{"low",n.low},{"high",n.high},{"x",n.pos.x()},{"y",n.pos.y()}});for(const auto&e:edges)es.append(QJsonObject{{"from",e.from},{"to",e.to},{"port",e.port}});return {{"nodes",ns},{"edges",es}};}
-    void load(QJsonObject j,int count){if(j.isEmpty()){reset(count);return;}nodes.clear();edges.clear();next=1;for(auto v:j["nodes"].toArray()){auto x=v.toObject();FlowNode n;n.id=x["id"].toInt();n.window=x["window"].toInt(-1);n.type=x["type"].toString();n.name=x["name"].toString();n.logic=x["logic"].toString("AND");n.threshold=x["threshold"].toInt(2);n.feature=x["feature"].toInt();n.featureB=x["feature_b"].toInt();n.anchor=x["anchor"].toBool();n.relation=x["relation"].toString();n.operation=x["operation"].toString("Add");n.constant=x["constant"].toDouble();n.low=x["low"].toDouble();n.high=x["high"].toDouble(1e9);n.pos={x["x"].toDouble(),x["y"].toDouble()};nodes<<n;next=qMax(next,n.id+1);}for(auto v:j["edges"].toArray()){auto x=v.toObject();edges<<FlowEdge{x["from"].toInt(),x["to"].toInt(),x["port"].toString()};}}
+    QJsonObject save()const{QJsonArray ns,es;for(const auto&n:nodes)ns.append(QJsonObject{{"id",n.id},{"window",n.window},{"type",n.type},{"name",n.name},{"logic",n.logic},{"threshold",n.threshold},{"feature",n.feature},{"feature_b",n.featureB},{"relation",n.relation},{"operation",n.operation},{"constant",n.constant},{"low",n.low},{"high",n.high},{"x",n.pos.x()},{"y",n.pos.y()}});for(const auto&e:edges)es.append(QJsonObject{{"from",e.from},{"to",e.to},{"port",e.port}});return {{"nodes",ns},{"edges",es}};}
+    void load(QJsonObject j,int count){if(j.isEmpty()){reset(count);return;}nodes.clear();edges.clear();next=1;for(auto v:j["nodes"].toArray()){auto x=v.toObject();FlowNode n;n.id=x["id"].toInt();n.window=x["window"].toInt(-1);n.type=x["type"].toString();n.name=x["name"].toString();n.logic=x["logic"].toString("AND");n.threshold=x["threshold"].toInt(2);n.feature=x["feature"].toInt();n.featureB=x["feature_b"].toInt();n.relation=x["relation"].toString();n.operation=x["operation"].toString("Add");n.constant=x["constant"].toDouble();n.low=x["low"].toDouble();n.high=x["high"].toDouble(1e9);n.pos={x["x"].toDouble(),x["y"].toDouble()};nodes<<n;next=qMax(next,n.id+1);}for(auto v:j["edges"].toArray()){auto x=v.toObject();edges<<FlowEdge{x["from"].toInt(),x["to"].toInt(),x["port"].toString()};}}
     QString validate(int count)const{QVector<int> o;if(!order(o))return "Cycle or invalid node ID";int starts=0,results=0;QSet<int> reachable,used;for(int id:o){auto n=node(id);if(n->type=="Start"){++starts;reachable.insert(id);}for(const auto&e:edges)if(e.to==id&&reachable.contains(e.from))reachable.insert(id);if(!reachable.contains(id))return "Disconnected block: "+n->name;if(n->type=="Result")++results;if(n->type=="Inspection"){if(n->window<0||n->window>=count||used.contains(n->window))return "Invalid or duplicate inspection block";used.insert(n->window);}if(!QStringList{"Start","Inspection","Switch","Parallel","Logic","Result","Relationship","Comparison","Calculation","Data Transfer","Sequential"}.contains(n->type))return "Unknown block type";int in=0,out=0;for(const auto&e:edges){if(e.to==id)++in;if(e.from==id)++out;if(e.from==id&&(e.port!="Always"&&e.port!="OK"&&e.port!="NG"))return "Invalid connection port";if(e.from==id&&n->type!="Switch"&&e.port!="Always")return "Conditional ports require a Switch";}if(n->type=="Start"&&in)return "Start cannot have inputs";if(n->type=="Result"&&out)return "Result cannot have outputs";if(n->type!="Result"&&!out)return "Dead end: "+n->name;if((n->type=="Switch"||n->type=="Comparison")&&in!=1&&n->feature==0)return "Switch needs one input or a feature ID";if(n->logic=="N of M"&&n->threshold>in&&(n->type=="Logic"||n->type=="Result"))return "Required passes exceeds incoming connections";if(n->logic=="NOT"&&in!=1&&(n->type=="Logic"||n->type=="Result"))return "NOT requires one input";}if(starts!=1||results!=1)return "Exactly one Start and Result required";if(used.size()!=count)return "Missing inspection block";return {};}
 };
 class FlowItem:public QGraphicsRectItem{
-public: int id;std::function<void(QPointF)> moved;std::function<void()> opened;FlowItem(int i):QGraphicsRectItem(0,0,180,62),id(i){setFlags(ItemIsMovable|ItemIsSelectable|ItemSendsGeometryChanges);setZValue(1);}
-protected: void mouseDoubleClickEvent(QGraphicsSceneMouseEvent* e) override {e->accept();if(opened)opened();}
+public: int id;std::function<void(QPointF)> moved;std::function<void()> opened;FlowItem(int i):QGraphicsRectItem(0,0,180,62),id(i){setFlags(ItemIsMovable|ItemIsSelectable|ItemSendsGeometryChanges);setAcceptHoverEvents(true);setZValue(1);}
+protected:
+    void hoverEnterEvent(QGraphicsSceneHoverEvent* e) override {
+        normalPen_=pen();
+        QPen hoverPen=normalPen_;
+        hoverPen.setColor(QColor("#0868dc"));
+        hoverPen.setWidthF(3);
+        setPen(hoverPen);
+        QGraphicsRectItem::hoverEnterEvent(e);
+    }
+    void hoverLeaveEvent(QGraphicsSceneHoverEvent* e) override {
+        setPen(normalPen_);
+        QGraphicsRectItem::hoverLeaveEvent(e);
+    }
+    void mouseDoubleClickEvent(QGraphicsSceneMouseEvent* e) override {e->accept();if(opened)opened();}
     QVariant itemChange(GraphicsItemChange c,const QVariant&v)override{if(c==ItemPositionHasChanged&&moved)moved(v.toPointF());return QGraphicsRectItem::itemChange(c,v);}
+private:
+    QPen normalPen_;
+};
+
+class FlowConnectionItem : public QGraphicsPathItem {
+public:
+    const int row;
+
+    FlowConnectionItem(int edgeRow,const QPainterPath& curve,const QPolygonF& arrow)
+        : QGraphicsPathItem(curve),row(edgeRow),arrow_(arrow) {
+        setPen(QPen(Qt::black,18,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+        setFlag(ItemIsSelectable);
+        setAcceptHoverEvents(true);
+        setCursor(Qt::PointingHandCursor);
+    }
+
+    QRectF boundingRect() const override {
+        return QGraphicsPathItem::boundingRect().united(arrow_.boundingRect());
+    }
+
+    QPainterPath shape() const override {
+        QPainterPath hit=QGraphicsPathItem::shape();
+        QPainterPath head;
+        head.addPolygon(arrow_);
+        head.closeSubpath();
+        return hit.united(head);
+    }
+
+    void paint(QPainter* painter,const QStyleOptionGraphicsItem*,QWidget*) override {
+        const QColor color(isSelected()?"#005bbb":hovered_?"#1484d6":"#71849b");
+        painter->setPen(QPen(color,isSelected()?4: hovered_?3:2));
+        painter->setBrush(Qt::NoBrush);
+        painter->drawPath(path());
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(color);
+        painter->drawPolygon(arrow_);
+    }
+
+protected:
+    void hoverEnterEvent(QGraphicsSceneHoverEvent* event) override {
+        hovered_=true;update();
+        QGraphicsPathItem::hoverEnterEvent(event);
+    }
+    void hoverLeaveEvent(QGraphicsSceneHoverEvent* event) override {
+        hovered_=false;update();
+        QGraphicsPathItem::hoverLeaveEvent(event);
+    }
+
+private:
+    QPolygonF arrow_;
+    bool hovered_=false;
 };
 
 // Ports are explicit: input top, output bottom. Switch has two output ports.

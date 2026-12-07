@@ -722,7 +722,8 @@ VerifyToolResult VerifyTool::run(const cv::Mat &patchBgr,
     } else if (!m_params.calibrated) {
         out.detail = QStringLiteral(
             "This recipe is not calibrated, so no verdict is possible. Teach the "
-            "characters from good parts, then calibrate.");
+            "characters from good parts in the Teach tab; the limits are set by "
+            "themselves after Store once enough placements are taught.");
     }
     return out;
 }
@@ -876,7 +877,7 @@ void VerifyTool::drawOverlay(cv::Mat &overlay, const VerifyToolResult &result,
         /* VisionInspectionWizard: above the character labels when they are
          * drawn (they sit just over the row), on a dark backing. */
         const int lift = m_params.showCharacterBoxes && !result.characters.empty() ? 34 : 0;
-        const std::string text = result.summary().toStdString();
+        const std::string text = result.headline().toStdString();
         const cv::Point at(std::max(0, head.x), std::max(16, head.y - 10 - lift));
         int base = 0;
         const cv::Size ts = cv::getTextSize(text, cv::FONT_HERSHEY_SIMPLEX, 0.5, 2, &base);

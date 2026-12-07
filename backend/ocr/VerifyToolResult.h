@@ -204,6 +204,20 @@ struct VerifyToolResult
                  head, readingShown(), conf, reason, at);
     }
 
+    /* VisionInspectionWizard: the short line drawn on the image -- what was
+     * read and, when there is one, the verdict. The long summary() stays for
+     * the log, Run Mode's table and the tooltip under the image. */
+    QString headline() const
+    {
+        if (!ran) return QStringLiteral("OCR: did not run");
+        if (!haveVerdict)
+            return readingText().isEmpty() ? QStringLiteral("Nothing read")
+                                           : QStringLiteral("Read ") + readingShown();
+        QString s = (pass ? QStringLiteral("OK ") : QStringLiteral("NG ")) + readingShown();
+        if (!pass && failedAt >= 0) s += QStringLiteral(" at character %1").arg(failedAt + 1);
+        return s;
+    }
+
     QJsonObject toJson() const
     {
         QJsonObject o;

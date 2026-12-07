@@ -389,7 +389,12 @@ void drawFailure(cv::Mat& overlay, const ToOverlay& toOverlay, const cv::Rotated
     for (int i = 0; i < 4; ++i) q[i] = toOverlay(p[i]);
     for (int i = 0; i < 4; ++i) cv::line(overlay, q[i], q[(i + 1) % 4], red, 2, cv::LINE_AA);
     const cv::Rect anchor = cv::boundingRect(std::vector<cv::Point2f>(q, q + 4));
-    cv::putText(overlay, ("OCR Tool: " + message).toStdString(),
+    // Short on the image: the first clause only. The full message is shown
+    // under the image and in Run Mode's table.
+    QString shortMessage = message;
+    shortMessage.remove(QStringLiteral("OCR Tool: "));
+    shortMessage = shortMessage.section(QStringLiteral(" - "), 0, 0).section(QStringLiteral(". "), 0, 0).left(60);
+    cv::putText(overlay, ("OCR: " + shortMessage).toStdString(),
                 cv::Point(std::max(0, anchor.x), std::max(20, anchor.y - 8)),
                 cv::FONT_HERSHEY_SIMPLEX, 0.6, red, 2);
 }
