@@ -1086,8 +1086,7 @@ private:
 <li><b>How to find the text</b>: <i>Bypass</i> when the part always sits in the same place (or a fixture moves the box with it) - about 11 ms.
 <i>Detect text in the whole ROI</i> when the part moves - about 1.5-2 s.</li>
 <li><b>How to read</b>: leave <i>Pretrained line reader</i>.</li>
-<li><b>What the marking should say</b>: type the expected text in <b>Expected strings</b>, one per line. Any line may match.</li>
-<li><b>Judge</b>: <i>Reading matches a reference string</i> for a simple pass/fail on the text.</li>
+<li><b>Judge</b>: <i>Reading matches a reference string</i> for a simple pass/fail on the text, then type the expected text in <b>Reference characters</b>, one per line. Any line may match.</li>
 <li>Run several good parts and one wrong / missing marking in Run Mode.</li>
 </ol>
 
@@ -1098,7 +1097,7 @@ private:
 <b>Cut</b> (type what the part says, cut it into characters) &rarr; <b>Check</b> (correct any wrong character, confirm look-alikes)
 &rarr; <b>Store</b> &rarr; <b>Library</b>.</li>
 <li>Repeat Cut &rarr; Check &rarr; Store for several <b>placements</b>: take the part out, put it back, teach again. The pass/fail limits are set by themselves after each Store, once the minimum number of placements in Settings &rarr; Judge (30 by default) is reached.</li>
-<li>Set <b>How to read</b> to <i>Character by character</i> or <i>Hybrid</i> (both readers; any disagreement fails), and <b>Judge</b> to <i>Verify string</i>.</li>
+<li>Set <b>How to read</b> to <i>Character by character</i> or <i>Hybrid</i> (both readers; any disagreement fails), and <b>Judge</b> to <i>Reading matches a reference string</i>, with the text in <b>Reference characters</b>.</li>
 <li>Until the limits are set the tool reports EVALUATION, not PASS.</li>
 </ol>
 
@@ -2820,7 +2819,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         auto summaries=std::make_shared<std::function<void()>>();
         auto changed=[this,summaries]{detLineTimer_->start();if(*summaries)(*summaries)();};
         const auto&f=windows_[active_].detections[i];
-        QVector<QPlainTextEdit*> linesFields;QHash<QString,QFormLayout*> forms;
+        QHash<QString,QFormLayout*> forms;
         const QString keyBase=groups.isEmpty()?QString():groups.first().name+"/";
         QHash<QString,QToolButton*> arrows;QHash<QString,QLabel*> summaryLabels;QHash<QString,QCheckBox*> enables;
         Fold advanced;QVBoxLayout*advancedLayout=nullptr;QStringList advancedNames;
@@ -2845,15 +2844,15 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 auto setText=[this,i,slot](const QString&val){if(i<windows_[active_].detections.size()&&slot<windows_[active_].detections[i].textParams.size())windows_[active_].detections[i].textParams[slot]=val;};
                 if(p.kind==Kind::Number){auto*s=new QDoubleSpinBox;s->setDecimals(0);s->setRange(p.lo,p.hi);s->setValue(f.extraParams.value(slot,p.initial));field=s;
                     connect(s,QOverload<double>::of(&QDoubleSpinBox::valueChanged),this,[setNumber,changed](double val){setNumber(val);changed();});}
-                else if(p.kind==Kind::Choice){auto*c=new QComboBox;c->addItems(p.choices);c->setCurrentIndex(qBound(0,int(f.extraParams.value(slot,0)),p.choices.size()-1));field=c;
-                    connect(c,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[setNumber,changed,applyVisibility](int ix){setNumber(ix);applyVisibility();changed();});}
+                else if(p.kind==Kind::Choice){auto*c=new QComboBox;c->addItems(p.choices);c->setCurrentIndex(qMax(0,tool_params::choiceIndex(p,f.extraParams.value(slot,p.initial))));field=c;
+                    connect(c,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[p,setNumber,changed,applyVisibility](int ix){setNumber(tool_params::choiceValue(p,ix));applyVisibility();changed();});}
                 else if(p.kind==Kind::Toggle){QCheckBox*c=nullptr;field=wrappedCheck(c,p.label,f.extraParams.value(slot,p.initial)!=0);
                     connect(c,&QCheckBox::toggled,this,[setNumber,changed](bool on){setNumber(on?1:0);changed();});}
                 else if(p.kind==Kind::Lines){auto*t=new QPlainTextEdit(f.textParams.value(slot));t->setTabChangesFocus(true);t->setLineWrapMode(QPlainTextEdit::NoWrap);
                     t->setPlaceholderText("Type the text the part should carry, e.g. A 654 140 64 04\nPress Enter to add another line - as many as you need; any one may match.");
                     // Grows with the text: 3 lines when empty, up to 12, then it scrolls.
                     auto fit=[t]{const int n=std::clamp(t->document()->blockCount()+1,3,12);t->setFixedHeight(t->fontMetrics().lineSpacing()*n+S(14));};fit();
-                    field=t;linesFields<<t;
+                    field=t;
                     connect(t,&QPlainTextEdit::textChanged,this,[t,setText,changed,fit]{setText(t->toPlainText());fit();changed();});}
                 else if(p.kind==Kind::Text){auto*t=new QLineEdit(f.textParams.value(slot));field=t;
                     connect(t,&QLineEdit::textChanged,this,[setText](const QString&s){setText(s);});connect(t,&QLineEdit::editingFinished,this,changed);}
@@ -2875,7 +2874,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 if(!r.label&&r.p.kind!=tool_params::Kind::Toggle)continue;   // hints
                 if(!isShown(r.p,d.extraParams))continue;
                 const double val=d.extraParams.value(r.p.slot);QString shortLabel=r.p.label.section('(',0,0).trimmed();
-                if(r.p.kind==tool_params::Kind::Choice)parts[r.p.group]<<r.p.choices.value(int(val));
+                if(r.p.kind==tool_params::Kind::Choice)parts[r.p.group]<<r.p.choices.value(qMax(0,tool_params::choiceIndex(r.p,val)));
                 else if(r.p.kind==tool_params::Kind::Number)parts[r.p.group]<<QString("%1 %2").arg(shortLabel).arg(val);
                 else if(r.p.kind!=tool_params::Kind::Toggle){const QString t=d.textParams.value(r.p.slot).trimmed().section('\n',0,0);if(!t.isEmpty())parts[r.p.group]<<"\""+t+"\"";}
             }
@@ -2883,29 +2882,6 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 QStringList p=parts.value(it.key());if(enables.contains(it.key()))p.prepend(enables[it.key()]->isChecked()?"on":"off");
                 it.value()->setText(p.join(" · "));}
         };
-        // OCR: the judges that compare against a reference string read the
-        // "Expected strings" box, which sits in an earlier section. Point to it
-        // right under the Judge choice (link scrolls to it and puts the cursor in).
-        if(ocrFontLibrary&&!linesFields.isEmpty()){
-            for(const auto&p:params){
-                if(p.kind!=Kind::Choice||p.label!="Judge"||!forms.contains(p.group))continue;
-                tool_params::Param when=p;when.showSlot=p.slot;when.showValues.clear();
-                for(const QString&j:{QString("Reading matches a reference string"),QString("Verify string (character by character)")}){const int ix=p.choices.indexOf(j);if(ix>=0)when.showValues<<ix;}
-                auto*hint=wrapped("Type the reference in <a href=\"#expected\">Expected strings</a> (one per line).","#0868dc");
-                QPlainTextEdit*target=linesFields.first();
-                QToolButton*targetArrow=nullptr;for(const auto&r:*rows)if(r.field==target)targetArrow=arrows.value(r.p.group);
-                hint->setTextFormat(Qt::RichText);hint->setTextInteractionFlags(Qt::TextBrowserInteraction);
-                connect(hint,&QLabel::linkActivated,this,[target,targetArrow]{
-                    if(targetArrow&&!targetArrow->isChecked())targetArrow->setChecked(true);
-                    for(QWidget*a=target->parentWidget();a;a=a->parentWidget())if(auto*sa=qobject_cast<QScrollArea*>(a)){sa->ensureWidgetVisible(target);break;}
-                    target->setFocus();});
-                QFormLayout*form=forms[p.group];int row=-1;QFormLayout::ItemRole role;
-                for(const auto&r:*rows)if(r.p.slot==p.slot&&r.p.kind==Kind::Choice&&r.p.label==p.label){form->getWidgetPosition(r.field,&row,&role);break;}
-                if(row>=0)form->insertRow(row+1,hint);else form->addRow(hint);
-                rows->push_back({when,nullptr,hint});
-                break;
-            }
-        }
         applyVisibility();(*summaries)();
         return w;
     }
@@ -3018,9 +2994,8 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
     void updateOcrTeachSource(){
         if(!ocrTeach_.source)return;
         const QString name=QFileInfo(blockImagePath(active_)).fileName();
-        ocrTeach_.source->setText(folderIndex_>=0&&!folderFiles_.isEmpty()
-            ?QString("Teaching from <b>%1</b> (%2 / %3). Change the image on the Import page (Browse Image or Previous / Next); keep the box where it is.").arg(name.toHtmlEscaped()).arg(folderIndex_+1).arg(folderFiles_.size())
-            :QString("Teaching from <b>%1</b>. Change the image on the Import page (Browse Image or Previous / Next); keep the box where it is.").arg(name.toHtmlEscaped()));
+        // Cut page: the image title only.
+        ocrTeach_.source->setText(QString("<b>%1</b>").arg(name.toHtmlEscaped()));
     }
     QWidget* buildOcrTeachTab(int i){
         auto&t=ocrTeach_;t=OcrTeachUi();t.featureIndex=i;
@@ -3064,17 +3039,22 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         auto*draw=btn("Draw boxes by hand…");handRow->addWidget(draw);
         draw->setToolTip("Draw one box round each character on the straightened row. Use it when the automatic cut splits or joins characters.");
         t.autoCut=btn("Back to automatic cut");handRow->addWidget(t.autoCut);
-        t.manualLine=wrapped("","#707070");a->addWidget(t.manualLine);updateOcrManualLine();
+        // Kept for the teach logic, not shown: the Cut page shows only the image title.
+        t.manualLine=wrapped("","#707070");sinkLayout->addWidget(t.manualLine);updateOcrManualLine();
         t.blocker=wrapped("","#b35c00");t.blocker->hide();sinkLayout->addWidget(t.blocker);
-        t.measured=wrapped("","#707070");a->addWidget(t.measured);a->addStretch();
+        t.measured=wrapped("","#707070");sinkLayout->addWidget(t.measured);a->addStretch();
         // 2. Check
         auto*b=page();
         t.cellCount=wrapped("Press Cut to see the row cut into numbered characters.");b->addWidget(t.cellCount);
         t.previewImage=new QLabel;t.previewImage->setAlignment(Qt::AlignCenter);t.previewImage->hide();b->addWidget(t.previewImage);
         b->addWidget(wrapped("Correct the \"Is\" column where a character is wrong, and answer any look-alike question in the last column.","#707070"));
-        t.cells=new QTableWidget(0,6);t.cells->setHorizontalHeaderLabels({"#","Is","How","width","ink","Confirm"});t.cells->verticalHeader()->hide();
+        t.cells=new QTableWidget(0,4);t.cells->setHorizontalHeaderLabels({"#","Is","How","Confirm"});t.cells->verticalHeader()->hide();
         t.cells->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);t.cells->horizontalHeader()->setStretchLastSection(true);
         t.cells->setEditTriggers(QAbstractItemView::NoEditTriggers);t.cells->setSelectionMode(QAbstractItemView::NoSelection);t.cells->setMinimumHeight(S(160));b->addWidget(t.cells,1);
+        // Back to Cut, beside the Confirm column: re-cut without hunting for the step bar.
+        auto*checkRow=new QHBoxLayout;b->addLayout(checkRow);
+        auto*backToCut=btn("◀ Back to Cut");backToCut->setToolTip("Return to Cut to change the box, the text or the character boxes.");
+        checkRow->addStretch();checkRow->addWidget(backToCut);
         // 3. Store
         auto*c=page();
         c->addWidget(new QLabel("Font library folder (one per part)"));
@@ -3126,6 +3106,7 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
         auto go=[this,id](int k){auto&tt=ocrTeach_;if(!tt.steps)return;k=qBound(0,k,tt.steps->count()-1);
             tt.steps->setCurrentIndex(k);ocrTeachMemory_[id].step=k;ocrTeachSync();};
         for(int k=0;k<t.stepButtons.size();++k)connect(t.stepButtons[k],&QPushButton::clicked,this,[go,k]{go(k);});
+        connect(backToCut,&QPushButton::clicked,this,[go]{go(0);});
         connect(t.back,&QPushButton::clicked,this,[this,go]{go(ocrTeach_.steps->currentIndex()-1);});
         connect(t.next,&QPushButton::clicked,this,[this,go]{const int k=ocrTeach_.steps->currentIndex();go(k>=ocrTeach_.steps->count()-1?0:k+1);});
         t.steps->setCurrentIndex(qBound(0,memory.step,t.steps->count()-1));
@@ -3294,8 +3275,6 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
                 updateOcrConfirmCell(k);refreshOcrStorable();});
             const int parts=c.value("parts").toInt();
             t.cells->setItem(k,2,new QTableWidgetItem(c.value("origin").toString()+(parts>1?QString(" (%1)").arg(parts):QString())));
-            t.cells->setItem(k,3,new QTableWidgetItem(QString::number(c.value("widthOverCell").toDouble(),'f',2)));
-            t.cells->setItem(k,4,new QTableWidgetItem(QString::number(c.value("inkFraction").toDouble(),'f',2)));
             updateOcrConfirmCell(k);
         }
     }
@@ -3304,11 +3283,11 @@ taught picture and with the same spot at other angles. A wrong answer is rejecte
     void updateOcrConfirmCell(int k){
         auto&t=ocrTeach_;if(!t.cells||k>=t.cells->rowCount())return;
         const QString label=t.labels.value(k).trimmed();
-        t.cells->removeCellWidget(k,5);t.cells->setItem(k,5,new QTableWidgetItem);
+        t.cells->removeCellWidget(k,3);t.cells->setItem(k,3,new QTableWidgetItem);
         if(label.isEmpty()||!sv_ocr_tool::isConfusable(label))return;
-        if(t.confirmed.contains(k)){t.cells->item(k,5)->setText("confirmed");return;}
+        if(t.confirmed.contains(k)){t.cells->item(k,3)->setText("confirmed");return;}
         auto*ask=new QPushButton(QString("is it %1, not %2?").arg(label,sv_ocr_tool::confusedWith(label)));
-        ask->setToolTip("Look at THIS character on the part, then confirm it.");t.cells->setCellWidget(k,5,ask);
+        ask->setToolTip("Look at THIS character on the part, then confirm it.");t.cells->setCellWidget(k,3,ask);
         connect(ask,&QPushButton::clicked,this,[this,k]{ocrTeach_.confirmed.insert(k);
             QTimer::singleShot(0,this,[this,k]{updateOcrConfirmCell(k);refreshOcrStorable();});});   // not inside the button's own click
     }

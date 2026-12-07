@@ -25,6 +25,8 @@ struct Param {
     QString label;
     double initial = 0, lo = 0, hi = 0;
     QStringList choices;    // Choice: the options; the stored value is the index
+    QVector<int> values;    // Choice, optional: the stored value of each option, when the
+                            // options shown are a subset of what recipes store
     QString text;           // Text/Lines/Folder: default value
     int showSlot = -1;      // shown only when extraParams[showSlot] is one of showValues
     QVector<int> showValues;
@@ -36,6 +38,17 @@ struct Group {
     QString help;           // vizbot's panel help, shown as the section's tooltip / info
     int enableSlot = -1;    // a toggle that switches the whole section on (e.g. Polar unwrap)
 };
+
+// Choice: the stored value of option `index`, and the option holding `stored` (-1 if none).
+inline int choiceValue(const Param& p, int index)
+{
+    return index >= 0 && index < p.values.size() ? p.values[index] : index;
+}
+inline int choiceIndex(const Param& p, double stored)
+{
+    const int v = int(std::lround(stored));
+    return p.values.isEmpty() ? (v >= 0 && v < p.choices.size() ? v : -1) : p.values.indexOf(v);
+}
 
 // Whether a row is shown for the current values.
 inline bool isShown(const Param& p, const QVector<double>& numbers)

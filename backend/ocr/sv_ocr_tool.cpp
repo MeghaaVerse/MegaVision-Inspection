@@ -41,7 +41,6 @@ constexpr int C = 0, D = 17, B = 25;
 const QString kRegion   = QStringLiteral("Region");
 const QString kFind     = QStringLiteral("How to find the text");
 const QString kRead     = QStringLiteral("How to read the characters");
-const QString kMarking  = QStringLiteral("What the marking should say");
 const QString kJudge    = QStringLiteral("Judge");
 const QString kDetector = QStringLiteral("Detector controls");
 const QString kGuards   = QStringLiteral("Row and size guards");
@@ -78,11 +77,16 @@ const QStringList kDetectionModes = {
 const QStringList kReaderModes = {
     "Pretrained line reader", "Character by character (trained font)", "Hybrid (both must agree)" };
 const QStringList kEngines = { "openvino", "paddle_ort" };
-const QStringList kRowPolicies = {
-    "Best match to the expected string", "Sharpest", "Tallest", "Most ink", "All rows" };
 const QStringList kJudges = {
     "Verify string (character by character)", "Evaluate only (no verdict)",
     "Character count within limits", "Reading matches a reference string", "Mean character score" };
+// Offered on the Settings tab: "Verify string" is gone. Stored as VerifyJudge values.
+const QStringList kJudgeChoices = {
+    "Reading matches a reference string", "Character count within limits",
+    "Mean character score", "Evaluate only (no verdict)" };
+const QVector<int> kJudgeValues = {
+    int(VerifyJudge::ReferenceString), int(VerifyJudge::CharacterCount),
+    int(VerifyJudge::CharacterScore), int(VerifyJudge::EvaluateOnly) };
 const QStringList kPolarities = { "Auto", "Dark marking on a light part", "Light marking on a dark part" };
 const QStringList kPresets = { "default", "dot-matrix (unvalidated)" };
 const QStringList kPolarDirections = { "Clockwise", "Anticlockwise" };
@@ -114,34 +118,21 @@ const QVector<Group>& groups()
             "Needs a font library and REFUSES without one rather than quietly reading the line instead.\n\nHybrid: "
             "both run and any disagreement fails the part. Not a vote - two methods that disagree about what is on "
             "the part are not evidence that the right thing is on it. Recommended once a font library exists."), -1 },
-        { kMarking, QStringLiteral(
-            "Expected strings, one per line; ANY of them may match. A row that satisfies two of them refuses rather "
-            "than choosing, because two part numbers are two different parts.\n\nFormat mask describes the SHAPE "
-            "when the exact string varies: ? anything, A letter, U upper, L lower, 9 digit, N letter or digit, _ "
-            "space, [ABC] one of these. Anything else is that literal character, so AA-9999 means two letters, a "
-            "dash, four digits. A violation is REPORTED and the reading is never corrected toward the mask - "
-            "correcting it would supply the very character the part is being checked for.\n\nCharacter set limits "
-            "what the recogniser may return. Never-substitute pairs are your own statement about your marking, "
-            "e.g. 0O,1I."), -1 },
         { kJudge, QStringLiteral(
-            "Verify string: every character is checked against the expected string and must satisfy EVERY source "
-            "of evidence available - the alignment, the pixels under it, the taught appearance, the classifier and "
-            "the format. Any disagreement is an NG with a reason code.\n\nEvaluate only: read and measure, never "
-            "conclude. Use it while setting a part up.\n\nNeither can PASS a part until this recipe is calibrated "
-            "in the Teach tab. An uncalibrated recipe reports EVALUATION, no verdict - that is not a near-pass."), -1 },
+            "Reading matches a reference string: the part passes when what is read equals one of the Reference "
+            "characters lines (spaces ignored).\n\nCharacter count: passes when the number of characters read is "
+            "within the limits.\n\nMean character score: passes when the reader is confident enough on average."
+            "\n\nEvaluate only: read and measure, never conclude. Use it while setting a part up.\n\nThese judge "
+            "the READING, not the ink: a damaged character that still reads correctly passes."), -1 },
         { kDetector, QStringLiteral(
             "Only used by 'Detect text in the whole ROI'.\n\nBox growth grows each detected polygon; the default "
             "200% is what the engines were built with. Pixel and box thresholds decide what counts as text. Max "
             "input side caps what the detector is given - measured on this hardware, lowering it changes detection "
             "cost by about 15 ms while readings fall away, so it is not the lever for cycle time."), -1 },
         { kGuards, QStringLiteral(
-            "Which row counts when several are found, and when to refuse rather than guess.\n\nBest match to the "
-            "expected string is the default and the only policy that cannot be fooled by a crisp row carrying the "
-            "WRONG text - on a part with a part number and a date code, the others are a coin toss between them."
-            "\n\nMinimum character height: below this the recogniser cannot resolve characters and the tool says "
-            "TEXT_TOO_SMALL rather than returning a partial read, which downstream looks exactly like missing "
-            "characters on a good part.\n\nRegion size guard: a region larger than this fraction of the frame is a "
-            "picture, not a marking, and is refused before anything is binarised."), -1 },
+            "On: text shorter than 10 px is refused as TEXT_TOO_SMALL instead of returning a partial read, and a "
+            "region larger than 25% of the frame is refused as a picture, not a marking.\n\nOff: neither check is "
+            "made. Leave it on unless a part is refused by one of them and you have checked it by eye."), -1 },
         { kPolar, QStringLiteral(
             "Straighten text stamped round a circle into a straight line before reading.\n\n"
             "1. Draw the box round the WHOLE circle, roughly centred on it (auto-detect then finds the exact centre "
@@ -171,19 +162,25 @@ const QVector<Param>& params()
         v << choice(D + 1, kRead, "Reader mode", kReaderModes)
           << textParam(Kind::Folder, kFontLibrarySlot, kRead, "Font library folder (taught characters)",
                        "One folder per part. The Teach tab stores every character you teach here.");
-        // What the marking should say
-        v << textParam(Kind::Lines, 0, kMarking, "Expected strings (one per line, any may match)")
-          << textParam(Kind::Text, 1, kMarking, "Format mask (e.g. UU-9999; blank = free text)")
-          << textParam(Kind::Text, 2, kMarking, "Character set the part can carry (blank = anything)")
-          << textParam(Kind::Text, 3, kMarking, "Never substitute these pairs (e.g. 0O,1I)");
         // Judge -- plain first, then what the Judge choice reveals
-        v << choice(D + 4, kJudge, "Judge", kJudges)
-          << number(C + 11, kJudge, "Minimum placements to calibrate", 30, 1, 200)
-          << toggle(B + 0, kJudge, "EXPERIMENT mode (calibrate below the minimum; results are labelled, never production)", false)
+        {
+            Param judge = choice(D + 4, kJudge, "Judge", kJudgeChoices);
+            judge.values = kJudgeValues;
+            judge.initial = int(VerifyJudge::ReferenceString);
+            judge.lo = 0; judge.hi = kJudges.size() - 1;
+            v << judge;
+        }
+        // The reference text: shown only for "Reading matches a reference string".
+        {
+            Param ref = textParam(Kind::Lines, 0, kJudge, "Reference characters",
+                                  "What the part should carry. One per line; any one may match.");
+            ref.showSlot = D + 4;
+            ref.showValues = { int(VerifyJudge::ReferenceString) };
+            v << ref;
+        }
+        v << number(C + 11, kJudge, "Minimum placements to calibrate", 30, 1, 200)
           << toggle(B + 1, kJudge, "Fail a character the classifier will not name", true)
           << toggle(B + 2, kJudge, "Fail the part when the two readers disagree (Hybrid)", true)
-          << number(C + 12, kJudge, "Verify: min posterior %", 50, 0, 100, D + 4, {0})
-          << number(C + 13, kJudge, "Verify: min margin %", 10, 0, 100, D + 4, {0})
           << number(C + 14, kJudge, "Count: fewest characters allowed", 1, 0, 200, D + 4, {2})
           << number(C + 15, kJudge, "Count: most characters allowed", 32, 0, 200, D + 4, {2})
           << number(C + 16, kJudge, "Match score: lowest accepted %", 70, 0, 100, D + 4, {4});
@@ -198,11 +195,7 @@ const QVector<Param>& params()
           << number(C + 7, kDetector, "Detector: pixel threshold %", 20, 5, 95, D + 0, {0})
           << number(C + 8, kDetector, "Detector: box score threshold %", 30, 5, 95, D + 0, {0});
         // Row and size guards
-        v << choice(D + 3, kGuards, "Which row counts", kRowPolicies)
-          << number(C + 1, kGuards, "Rows to read per frame (top-K)", 3, 1, 16)
-          << number(C + 2, kGuards, "Minimum character height (px)", 10, 4, 200)
-          << number(C + 9, kGuards, "Region size guard: max % of the frame", 25, 1, 100)
-          << number(C + 10, kGuards, "Hard time cap per frame (ms)", 15000, 200, 60000);
+        v << toggle(kGuardsSlot, kGuards, "Row and size guards", true);
         // Polar unwrap (its toggle is the section's switch)
         v << number(C + 4, kPolar, "Polar: inner radius (px)", 100, 0, 4096)
           << number(C + 5, kPolar, "Polar: outer radius (px)", 300, 1, 4096)
@@ -694,29 +687,35 @@ VerifyToolParams readParams(const QVector<double>& n, const QStringList& t,
     p.detectionMode = VerifyDetectionMode(idx(n, D + 0, kDetectionModes.size()));
     p.readerMode    = VerifyReaderMode(idx(n, D + 1, kReaderModes.size()));
     p.engineType    = kEngines.value(idx(n, D + 2, kEngines.size()));
-    p.rowPolicy     = idx(n, D + 3, kRowPolicies.size());
+    p.rowPolicy     = 0;   // Best match to the expected string: no longer a setting
     p.judge         = VerifyJudge(idx(n, D + 4, kJudges.size()));
+    // "Verify string" is no longer offered: a recipe saved with it is judged by
+    // the reference string, the remaining judge that compares against the text.
+    if (p.judge == VerifyJudge::VerifyString) p.judge = VerifyJudge::ReferenceString;
     p.polarity      = idx(n, D + 5, kPolarities.size());
     p.preset        = kPresets.value(idx(n, D + 6, kPresets.size()));
     p.polarClockwise = idx(n, D + 7, kPolarDirections.size()) == 0;
 
     p.maxSideLen       = int(num(n, C + 0, 640));
-    p.topK             = int(num(n, C + 1, 3));
-    p.minCharHeightPx  = num(n, C + 2, 10.0);
+    // Row and size guards are one switch now: on = the built-in values, off = no
+    // size checks. Row choice, rows per frame and the time cap are fixed.
+    const bool guards  = on(n, kGuardsSlot, true);
+    p.topK             = 3;
+    p.minCharHeightPx  = guards ? 10.0 : 0.0;
     p.threads          = int(num(n, C + 3, 0));
     p.polarInnerRadius = num(n, C + 4, 100.0);
     p.polarOuterRadius = num(n, C + 5, 300.0);
     p.unclipRatio      = float(num(n, C + 6, 200.0) / 100.0);
     p.detThresh        = float(num(n, C + 7, 20.0) / 100.0);
     p.boxThresh        = float(num(n, C + 8, 30.0) / 100.0);
-    p.maxFrameFraction = num(n, C + 9, 25.0) / 100.0;
-    p.maxTotalMs       = num(n, C + 10, 15000.0);
+    p.maxFrameFraction = guards ? 0.25 : 1.0;
+    p.maxTotalMs       = 15000.0;
     p.minPresentations = int(num(n, C + 11, 30));
     p.minCount = int(num(n, C + 14, 1));
     p.maxCount = int(num(n, C + 15, 32));
     p.minScore = num(n, C + 16, 70.0) / 100.0;
 
-    p.experimentMode     = on(n, B + 0, false);
+    p.experimentMode     = false;   // EXPERIMENT mode is no longer offered
     p.polarEnabled       = on(n, B + 3, false);
     p.polarAutoCentre    = on(n, B + 4, true);
     p.drawOverlay        = on(n, B + 5, true);
@@ -728,9 +727,11 @@ VerifyToolParams readParams(const QVector<double>& n, const QStringList& t,
 #else   // Qt 5.12 / 5.13 (the desktop's Qt)
     p.expectedStrings = text(t, 0).split(QLatin1Char('\n'), QString::SkipEmptyParts);
 #endif
-    p.formatMask      = text(t, 1);
-    p.charset         = text(t, 2);
-    p.neverSubstitute = text(t, 3);
+    // Format mask, character set and never-substitute pairs are no longer on the
+    // Settings tab, so a value left in an old recipe must not act unseen.
+    p.formatMask.clear();
+    p.charset.clear();
+    p.neverSubstitute.clear();
     p.fontLibraryDir  = text(t, kFontLibrarySlot);
 
     // As in vizbot: the widgets may only TIGHTEN what calibration measured.

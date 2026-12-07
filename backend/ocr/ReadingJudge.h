@@ -88,7 +88,7 @@ inline Outcome byReference(const QString &reading, const QStringList &references
         o.reason = QStringLiteral("NO_REFERENCE");
         o.detail = QStringLiteral(
             "No accepted string is set, so there is nothing to compare the "
-            "reading against. Fill in what the marking should say.");
+            "reading against. Fill in Reference characters under Judge.");
         return o;
     }
     if (reading.trimmed().isEmpty()) {

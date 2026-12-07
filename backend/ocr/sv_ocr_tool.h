@@ -45,8 +45,10 @@ using tool_params::isShown;
 
 // The one toggle this project adds: show the Teach tab.
 constexpr int kTrainModelSlot = 33;
+// Row and size guards: one on/off switch (this project).
+constexpr int kGuardsSlot = 35;
 // Number of extraParams slots the tool uses.
-constexpr int kNumericSlots = 35;
+constexpr int kNumericSlots = 36;
 // Polar unwrap: how much of the ring, in degrees, centred on the text (this project).
 constexpr int kPolarSpanSlot = 34;
 // Text values: expected strings, format mask, charset, never-substitute,
